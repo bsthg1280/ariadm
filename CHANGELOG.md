@@ -3,6 +3,7 @@
 ## [2.1.0] — Cập nhật ổn định CLI, Daemon & WebExtension
 
 ### Thay đổi chính
+- **Tải mọi loại file đa năng (dạng IDM clone)**: Không chỉ video, AriaDM hỗ trợ bắt và tải tăng tốc đa luồng (`aria2c`) cho tất cả các định dạng file thông thường: file nén (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`...), tài liệu (`.pdf`, `.docx`, `.xlsx`, `.epub`...), bộ cài đặt (`.exe`, `.msi`, `.apk`, `.deb`, `.pkg`, `.appimage`...), ảnh đĩa (`.iso`, `.dmg`, `.img`...), audio (`.mp3`, `.flac`, `.wav`...) và `.torrent` / `magnet:`. Extension tự động chặn download của trình duyệt (`chrome.downloads.onDeterminingFilename`) kèm cookie/referer/UA để chuyển sang daemon và phân loại vào thư mục danh mục (`category_dirs`).
 - **WebExtension Client (`extension/`)**: Hợp nhất giao diện quản lý vào extension (`app.html`, `popup.html`, `options.html`), đồng bộ danh sách tải và stream theo thời gian thực qua `chrome.storage.session`, hỗ trợ chọn trình phát media (`auto`, `mpv`, `celluloid`, `vlc`) và sửa rò rỉ event listener dropdown.
 - **Daemon (`daemon/server.py`, `daemon/play.py`, `daemon/settings.py`)**:
   - Thực thi giới hạn số tải đồng thời (`max_concurrent`) bằng hàng đợi `queued` và đánh thức động khi cập nhật cài đặt.
