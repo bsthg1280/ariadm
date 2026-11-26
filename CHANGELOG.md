@@ -3,14 +3,14 @@
 ## [2.1.0] — Cập nhật ổn định CLI, Daemon & WebExtension
 
 ### Thay đổi chính
-- **Tải mọi loại file đa năng (dạng IDM clone)**: Không chỉ video, AriaDM hỗ trợ bắt và tải tăng tốc đa luồng (`aria2c`) cho tất cả các định dạng file thông thường: file nén (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`...), tài liệu (`.pdf`, `.docx`, `.xlsx`, `.epub`...), bộ cài đặt (`.exe`, `.msi`, `.apk`, `.deb`, `.pkg`, `.appimage`...), ảnh đĩa (`.iso`, `.dmg`, `.img`...), audio (`.mp3`, `.flac`, `.wav`...) và `.torrent` / `magnet:`. Extension tự động chặn download của trình duyệt (`chrome.downloads.onDeterminingFilename`) kèm cookie/referer/UA để chuyển sang daemon và phân loại vào thư mục danh mục (`category_dirs`).
-- **WebExtension Client (`extension/`)**: Hợp nhất giao diện quản lý vào extension (`app.html`, `popup.html`, `options.html`), đồng bộ danh sách tải và stream theo thời gian thực qua `chrome.storage.session`, hỗ trợ chọn trình phát media (`auto`, `mpv`, `celluloid`, `vlc`) và sửa rò rỉ event listener dropdown.
-- **Daemon (`daemon/server.py`, `daemon/play.py`, `daemon/settings.py`)**:
-  - Thực thi giới hạn số tải đồng thời (`max_concurrent`) bằng hàng đợi `queued` và đánh thức động khi cập nhật cài đặt.
+- **Định hướng IDM Clone (tải đa dạng mọi loại file)**: Hỗ trợ bắt và tải tăng tốc đa luồng (`aria2c`) cho các định dạng file thông thường: file nén (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`...), tài liệu (`.pdf`, `.docx`, `.xlsx`, `.epub`...), bộ cài đặt (`.exe`, `.msi`, `.apk`, `.deb`, `.pkg`, `.appimage`...), ảnh đĩa (`.iso`, `.dmg`, `.img`...), audio (`.mp3`, `.flac`, `.wav`...), video/media và `.torrent` / `magnet:`. Extension tiếp nhận lượt tải từ trình duyệt (`chrome.downloads.onDeterminingFilename`) kèm cookie/referer/UA chuyển sang daemon và phân loại thư mục (`category_dirs`).
+- **WebExtension Client (`extension/`)**: Tích hợp giao diện quản lý trực tiếp vào extension (`app.html`, `popup.html`, `options.html`), đồng bộ danh sách tải và tối ưu event listener UI.
+- **Daemon (`daemon/server.py`, `daemon/settings.py`)**:
+  - Thực thi giới hạn số tải đồng thời (`max_concurrent`) qua hàng đợi `queued` và đánh thức động khi cập nhật cài đặt.
   - Khóa kiểm tra `Origin` theo Extension ID thực tế (hỗ trợ mở rộng qua `ARIADM_ALLOWED_EXTENSIONS`).
-  - Xử lý tín hiệu `SIGTERM` / `SIGINT` sạch sẽ khi thoát, dọn orphan player session và file tạm `0600` khi daemon khởi động lại.
-  - Chuẩn hóa đường dẫn cấu hình/cache (`cli/paths.py`), atomic task store với retention (`cli/task_store.py`), và thống nhất routing tải qua `cli/engine_router.py`.
-- **CLI & Sniffer (`cli/`)**: Hỗ trợ phân giải playlist HLS/DASH (`cli/hls.py`), Playwright sniffer với profile bền vững (`cli/browser_sniffer.py`), giữ cookie/referer/UA đầy đủ khi tải, và bộ kiểm thử tự động (`tests/`).
+  - Xử lý tín hiệu `SIGTERM` / `SIGINT` sạch sẽ khi thoát.
+  - Chuẩn hóa đường dẫn cấu hình/cache (`cli/paths.py`), atomic task store (`cli/task_store.py`), và thống nhất routing tải (`cli/engine_router.py`).
+- **CLI & Kiểm thử (`cli/`, `tests/`)**: Hỗ trợ phân giải định dạng tải (`cli/hls.py`), giữ đầy đủ header/cookie khi tải, cùng bộ kiểm thử tự động (`tests/`).
 
 ---
 
