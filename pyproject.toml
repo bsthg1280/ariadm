@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ariadm"
+version = "2.1.0"
+description = "AriaDM — agent-friendly video stream sniffer and multi-threaded downloader"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "AriaDM contributors" }]
+keywords = ["video", "hls", "dash", "yt-dlp", "aria2", "playwright", "cli"]
+dependencies = []
+
+[project.optional-dependencies]
+browser = ["playwright>=1.40"]
+stealth = ["patchright>=1.40"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+ariadm = "cli.ariadm:main"
+
+[tool.setuptools]
+packages = ["cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

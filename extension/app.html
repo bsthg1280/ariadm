@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AriaDM — Trình Quản Lý Tải Xuống & Phát Media</title>
+  <link rel="icon" type="image/png" href="icons/icon32.png">
+  <link rel="stylesheet" href="app.css">
+</head>
+<body class="theme-dark">
+  <div id="app-root" class="app-shell">
+    <header class="app-header">
+      <div class="header-left">
+        <button id="btn-sidebar-toggle" class="icon-btn mobile-only" type="button" aria-label="Bật/tắt thanh bên"></button>
+        <a href="#/tasks" class="brand" id="brand-link">
+          <span class="brand-icon" id="brand-icon"></span>
+          <span class="brand-name">AriaDM</span>
+          <span class="brand-tag">v2.1</span>
+        </a>
+      </div>
+
+      <div class="header-search">
+        <span class="search-icon" id="search-icon"></span>
+        <input id="search-input" type="search" placeholder="Tìm theo tên, URL, filename (Ctrl+F)..." autocomplete="off" aria-label="Tìm kiếm tác vụ">
+      </div>
+
+      <div class="header-actions">
+        <div id="health-pill" class="health-pill state-connecting" role="status" aria-live="polite">
+          <span class="pill-dot"></span>
+          <span id="health-pill-text">Đang kết nối...</span>
+        </div>
+        <button id="btn-add-url" class="btn btn-primary" type="button" title="Thêm URL (Ctrl+N)">
+          <span id="add-icon"></span>
+          <span>Thêm URL</span>
+        </button>
+        <button id="btn-settings" class="icon-btn" type="button" title="Cài đặt" aria-label="Cài đặt"></button>
+      </div>
+    </header>
+
+    <div id="banner-host" class="banner-host"></div>
+
+    <div class="app-body">
+      <aside id="app-sidebar" class="app-sidebar" aria-label="Điều hướng và bộ lọc"></aside>
+      <main id="app-main" class="app-main" tabindex="-1"></main>
+    </div>
+
+    <footer id="app-statusbar" class="app-statusbar"></footer>
+  </div>
+
+  <div id="modal-host" class="modal-host" aria-hidden="true"></div>
+  <div id="context-menu-host" class="context-menu-host" hidden></div>
+  <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

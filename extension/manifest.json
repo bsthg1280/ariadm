@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "AriaDM — Video & Multi-thread Downloader",
-  "version": "1.0.0",
-  "description": "Tự động bắt link video HLS, DASH, MP4, YouTube và tải đa luồng 16 kết nối bằng aria2c & yt-dlp.",
+  "name": "AriaDM — Multi-thread Downloader & Video Sniffer",
+  "version": "2.1.0",
+  "description": "Tự động bắt link tải file & video (HLS, DASH, MP4, YouTube...) tăng tốc 16 luồng bằng aria2c & yt-dlp, kèm trình quản lý & phát media mpv/Celluloid/VLC.",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -15,18 +15,32 @@
       "16": "icons/icon16.png",
       "32": "icons/icon32.png"
     },
-    "default_title": "AriaDM Video Downloader"
+    "default_title": "AriaDM Downloader"
+  },
+  "options_page": "options.html",
+  "commands": {
+    "open-manager": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+A"
+      },
+      "description": "Mở trình quản lý AriaDM"
+    }
   },
   "permissions": [
     "webRequest",
     "tabs",
     "activeTab",
-    "storage"
+    "storage",
+    "contextMenus",
+    "downloads",
+    "scripting",
+    "cookies"
   ],
   "host_permissions": [
     "<all_urls>"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   }
 }

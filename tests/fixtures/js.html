@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>JS Fixture</title></head>
+<body>
+  <video id="player" controls></video>
+  <script>
+    setTimeout(function () {
+      var player = document.getElementById('player');
+      // Built at runtime so a static HTML regex cannot see the URL.
+      player.src = '/master' + '.m3u8';
+      player.play().catch(function () {});
+    }, 300);
+  </script>
+</body>
+</html>

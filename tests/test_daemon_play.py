@@ -1,0 +1,374 @@
+# -*- coding: utf-8 -*-
+"""Unit & integration tests for Daemon Play API (FR-24, FR-26)."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+os.environ.setdefault("ARIADM_CACHE_DIR", tempfile.mkdtemp(prefix="ariadm-play-cache-"))
+os.environ.setdefault("ARIADM_CONFIG_DIR", tempfile.mkdtemp(prefix="ariadm-play-cfg-"))
+
+from cli import paths  # noqa: E402
+from daemon import play as daemon_play  # noqa: E402
+from daemon import server as srv  # noqa: E402
+
+
+class FakePlayerProc:
+    _next_pid = 90000
+
+    def __init__(self):
+        FakePlayerProc._next_pid += 1
+        self.pid = FakePlayerProc._next_pid
+        self.returncode = None
+        self._done = threading.Event()
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.returncode = 0
+        self._done.set()
+
+    def kill(self):
+        self.returncode = -9
+        self._done.set()
+
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout=timeout):
+            raise subprocess.TimeoutExpired(cmd="player", timeout=timeout)
+        return self.returncode
+
+
+class DaemonPlayTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp_cache = tempfile.mkdtemp(prefix="ariadm-play-test-cache-")
+        self.tmp_cfg = tempfile.mkdtemp(prefix="ariadm-play-test-cfg-")
+        self.tmp_home = tempfile.mkdtemp(prefix="ariadm-play-test-home-")
+        os.makedirs(os.path.join(self.tmp_home, "Downloads"), exist_ok=True)
+
+        self.orig_env = {
+            k: os.environ.get(k)
+            for k in ("ARIADM_CACHE_DIR", "ARIADM_CONFIG_DIR", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "ARIADM_TOKEN")
+        }
+        os.environ["ARIADM_CACHE_DIR"] = self.tmp_cache
+        os.environ["ARIADM_CONFIG_DIR"] = self.tmp_cfg
+        os.environ["HOME"] = self.tmp_home
+        os.environ["DISPLAY"] = ":0"
+        os.environ.pop("ARIADM_TOKEN", None)
+
+        with daemon_play._play_lock:
+            daemon_play._sessions.clear()
+            daemon_play._player_cache["ts"] = 0.0
+            daemon_play._player_cache["players"] = []
+            daemon_play._last_log_path = ""
+
+        self.server = srv.create_server("127.0.0.1", 0)
+        self.port = self.server.server_port
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        daemon_play.shutdown_all_sessions()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        for k, v in self.orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(self.tmp_cache, ignore_errors=True)
+        shutil.rmtree(self.tmp_cfg, ignore_errors=True)
+        shutil.rmtree(self.tmp_home, ignore_errors=True)
+
+    def _req(self, method, path, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8", errors="ignore")
+            return err.code, json.loads(raw) if raw else {}
+
+    def test_infer_kind_and_build_argv_security(self):
+        self.assertEqual(daemon_play.infer_media_kind("https://cdn.example/master.m3u8", None), "hls")
+        self.assertEqual(daemon_play.infer_media_kind("https://cdn.example/manifest.mpd", None), "dash")
+        self.assertEqual(daemon_play.infer_media_kind("https://cdn.example/movie.mp4", None), "file")
+        self.assertEqual(daemon_play.infer_media_kind("https://www.youtube.com/watch?v=1", None), "page")
+        self.assertEqual(daemon_play.infer_media_kind(None, "/home/u/a.mkv"), "file")
+
+        argv = daemon_play.build_player_argv(
+            player_id="mpv",
+            player_path="/usr/bin/mpv",
+            target="https://cdn.example/master.m3u8",
+            is_local=False,
+            kind="hls",
+            title="-evil\x07title",
+            referer="https://example.com",
+            ua="Agent/1.0",
+            cookies="secret_session=xyz",
+            start=15,
+            audio_only=True,
+            header_file="/tmp/hdr.conf",
+        )
+        joined = " ".join(argv)
+        self.assertNotIn("secret_session", joined)
+        self.assertIn("--include=/tmp/hdr.conf", argv)
+        self.assertIn("--vid=no", argv)
+        self.assertIn("--start=15", argv)
+        self.assertNotIn("\x07", joined)
+
+        cel_argv = daemon_play.build_player_argv(
+            player_id="celluloid",
+            player_path="/usr/bin/celluloid",
+            target="https://cdn.example/master.m3u8",
+            is_local=False,
+            kind="hls",
+            title="Test",
+            cookies="secret_session=xyz",
+            start=10,
+            audio_only=True,
+            header_file="/tmp/hdr.conf",
+        )
+        self.assertIn("--new-window", cel_argv)
+        self.assertIn("--mpv-include=/tmp/hdr.conf", cel_argv)
+        self.assertIn("--mpv-vid=no", cel_argv)
+        self.assertIn("--mpv-start=10", cel_argv)
+        self.assertNotIn("secret_session", " ".join(cel_argv))
+
+    def test_detect_players_cache_and_refresh(self):
+        calls = []
+
+        def fake_which(name):
+            calls.append(name)
+            return "/usr/bin/mpv" if name == "mpv" else None
+
+        with mock.patch("daemon.play.shutil.which", side_effect=fake_which), \
+                mock.patch("daemon.play._extract_version", return_value="0.38.0"):
+            p1 = daemon_play.detect_players()
+            p2 = daemon_play.detect_players()
+            self.assertEqual(len(p1), 1)
+            self.assertEqual(p1[0]["id"], "mpv")
+            self.assertEqual(len(p2), 1)
+            # Second call hits 60s cache (4 which checks only on first call: mpv, celluloid, vlc, cvlc)
+            self.assertEqual(len(calls), 4)
+
+            code, res = self._req("GET", "/api/players?refresh=1")
+            self.assertEqual(code, 200)
+            self.assertEqual(len(res["players"]), 1)
+            self.assertEqual(len(calls), 8)
+
+    def test_play_mpv_hls_cookies_dedup_limit_and_stop(self):
+        spawned_argvs = []
+        fake_procs = []
+
+        def fake_popen(argv, **kwargs):
+            spawned_argvs.append(argv)
+            p = FakePlayerProc()
+            fake_procs.append(p)
+            return p
+
+        players = [
+            {"id": "mpv", "path": "/usr/bin/mpv", "version": "0.38.0", "capabilities": ["hls", "dash", "page", "cookies", "audio_only"]},
+            {"id": "vlc", "path": "/usr/bin/vlc", "version": "3.0.21", "capabilities": ["hls", "audio_only"]},
+        ]
+
+        with mock.patch("daemon.play.detect_players", return_value=players), \
+                mock.patch("daemon.play.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch("daemon.play.os.killpg", side_effect=lambda pgid, sig: None):
+            code, res = self._req("POST", "/api/play", {
+                "url": "https://cdn.example.com/master.m3u8",
+                "referer": "https://example.com/watch\r\nX-Evil: 1",
+                "cookies": "sid=supersecret",
+                "ua": "Mozilla/5.0",
+                "title": "Test HLS",
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(res["player"], "mpv")
+            self.assertFalse(res["deduplicated"])
+            sid = res["session_id"]
+
+            # Cookie must NOT be in argv; header include file must be 0600
+            argv = spawned_argvs[0]
+            self.assertNotIn("supersecret", " ".join(argv))
+            inc = [a for a in argv if a.startswith("--include=")][0].split("=", 1)[1]
+            self.assertTrue(os.path.exists(inc))
+            self.assertEqual(os.stat(inc).st_mode & 0o777, 0o600)
+            with open(inc, encoding="utf-8") as hdr_f:
+                content = hdr_f.read()
+            self.assertIn("Cookie: sid=supersecret", content)
+            self.assertNotIn("\r", content)
+
+            # Deduplicate same url + player
+            code, dup = self._req("POST", "/api/play", {
+                "url": "https://cdn.example.com/master.m3u8",
+                "player": "mpv",
+            })
+            self.assertEqual(code, 200)
+            self.assertTrue(dup["deduplicated"])
+            self.assertEqual(dup["session_id"], sid)
+
+            # Sessions list
+            code, sess = self._req("GET", "/api/play/sessions")
+            self.assertEqual(code, 200)
+            self.assertEqual(len(sess["sessions"]), 1)
+            self.assertEqual(sess["sessions"][0]["id"], sid)
+
+            # Max players limit (default 3) -> 4th returns 409
+            self._req("POST", "/api/play", {"url": "https://cdn.example.com/2.mp4"})
+            self._req("POST", "/api/play", {"url": "https://cdn.example.com/3.mp4"})
+            code, err409 = self._req("POST", "/api/play", {"url": "https://cdn.example.com/4.mp4"})
+            self.assertEqual(code, 409)
+            self.assertEqual(err409["code"], "TOO_MANY_SESSIONS")
+
+            # Stop first session -> header file deleted
+            with mock.patch("daemon.play._terminate_session_proc", side_effect=lambda s: (
+                s["proc"].terminate(),
+                daemon_play._remove_file_silent(s.get("header_file")),
+            )):
+                code, stop_res = self._req("POST", "/api/play/stop", {"session_id": sid})
+                self.assertEqual(code, 200)
+                self.assertEqual(stop_res["stopped"], 1)
+                self.assertFalse(os.path.exists(inc))
+
+                code, stop_missing = self._req("POST", "/api/play/stop", {"session_id": "nonexistent"})
+                self.assertEqual(code, 404)
+
+    def test_play_vlc_warnings_and_page_resolution(self):
+        players = [
+            {"id": "vlc", "path": "/usr/bin/vlc", "version": "3.0.21", "capabilities": ["hls", "audio_only"]},
+        ]
+
+        def fake_popen(argv, **kwargs):
+            return FakePlayerProc()
+
+        with mock.patch("daemon.play.detect_players", return_value=players), \
+                mock.patch("daemon.play.subprocess.Popen", side_effect=fake_popen):
+            # Cookie warning on VLC
+            code, res = self._req("POST", "/api/play", {
+                "url": "https://cdn.example.com/manifest.mpd",
+                "cookies": "auth=1",
+                "player": "vlc",
+            })
+            self.assertEqual(code, 200)
+            self.assertIn("COOKIE_UNSUPPORTED", res["warnings"])
+            self.assertIn("DASH_BEST_EFFORT", res["warnings"])
+
+            # Page URL on VLC -> yt-dlp -g -f b failure -> 422 NO_COMBINED_FORMAT
+            with mock.patch("daemon.play._resolve_vlc_page_url", side_effect=daemon_play.PlayError(422, "NO_COMBINED_FORMAT", "no format")):
+                code, err = self._req("POST", "/api/play", {
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "player": "vlc",
+                })
+                self.assertEqual(code, 422)
+                self.assertEqual(err["code"], "NO_COMBINED_FORMAT")
+
+    def test_play_error_cases_display_player_allowlist_and_schemes(self):
+        # Magnet -> 400 UNSUPPORTED_MEDIA
+        code, err = self._req("POST", "/api/play", {"url": "magnet:?xt=urn:btih:" + "a" * 40})
+        self.assertEqual(code, 400)
+        self.assertEqual(err["code"], "UNSUPPORTED_MEDIA")
+
+        # Option-like URL -> 400 INVALID_REQUEST
+        code, err = self._req("POST", "/api/play", {"url": "--exec=id"})
+        self.assertEqual(code, 400)
+        self.assertEqual(err["code"], "INVALID_REQUEST")
+
+        # File outside allowlist -> 403 PATH_FORBIDDEN
+        code, err = self._req("POST", "/api/play", {"file_path": "/etc/passwd"})
+        self.assertEqual(code, 403)
+        self.assertEqual(err["code"], "PATH_FORBIDDEN")
+
+        # Missing file inside allowlist -> 404 FILE_NOT_FOUND
+        code, err = self._req("POST", "/api/play", {"file_path": os.path.join(self.tmp_home, "Downloads", "nope.mp4")})
+        self.assertEqual(code, 404)
+        self.assertEqual(err["code"], "FILE_NOT_FOUND")
+
+        # No player -> 404 NO_PLAYER
+        with mock.patch("daemon.play.detect_players", return_value=[]):
+            code, err = self._req("POST", "/api/play", {"url": "https://example.com/v.mp4"})
+            self.assertEqual(code, 404)
+            self.assertEqual(err["code"], "NO_PLAYER")
+
+        # No DISPLAY / WAYLAND_DISPLAY -> 422 NO_DISPLAY
+        os.environ.pop("DISPLAY", None)
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        code, err = self._req("POST", "/api/play", {"url": "https://example.com/v.mp4"})
+        self.assertEqual(code, 422)
+        self.assertEqual(err["code"], "NO_DISPLAY")
+
+    def test_vlc_capabilities_and_reap_orphan_sessions(self):
+        with mock.patch("daemon.play.shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "vlc" else None), \
+                mock.patch("daemon.play._extract_version", return_value="3.0.21"):
+            players = daemon_play.detect_players(force=True)
+            self.assertEqual(len(players), 1)
+            self.assertEqual(players[0]["capabilities"], ["hls", "dash", "page", "audio_only"])
+
+        play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
+        orphan_hdr = str(play_dir / "deadbeef.headers.conf")
+        stale_hdr = str(play_dir / "stalehdr.headers.conf")
+        with open(orphan_hdr, "w", encoding="utf-8") as f:
+            f.write('referrer="https://example.com"\n')
+        with open(stale_hdr, "w", encoding="utf-8") as f:
+            f.write('referrer="https://stale.example.com"\n')
+
+        orphan_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "--marker", orphan_hdr],
+            start_new_session=True,
+        )
+        unrelated_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "--other"],
+            start_new_session=True,
+        )
+        try:
+            with open(play_dir / "deadbeef.session.json", "w", encoding="utf-8") as f:
+                json.dump({
+                    "id": "deadbeef",
+                    "pid": orphan_proc.pid,
+                    "pgid": os.getpgid(orphan_proc.pid),
+                    "player": "python",
+                    "player_path": sys.executable,
+                    "header_file": orphan_hdr,
+                    "target": "https://example.com/v.m3u8",
+                }, f)
+            # Stale record pointing to an unrelated process (PID reuse simulation) must NOT kill unrelated_proc
+            with open(play_dir / "reusedpid.session.json", "w", encoding="utf-8") as f:
+                json.dump({
+                    "id": "reusedpid",
+                    "pid": unrelated_proc.pid,
+                    "pgid": os.getpgid(unrelated_proc.pid),
+                    "player": "mpv",
+                    "player_path": "/usr/bin/mpv",
+                    "header_file": "/tmp/does-not-exist",
+                    "target": "https://example.com/other.m3u8",
+                }, f)
+
+            reaped = daemon_play.reap_orphan_sessions()
+            self.assertEqual(reaped, 1)
+            orphan_proc.wait(timeout=4)
+            self.assertIsNotNone(orphan_proc.returncode)
+            self.assertIsNone(unrelated_proc.poll())
+            self.assertFalse(os.path.exists(orphan_hdr))
+            self.assertFalse(os.path.exists(stale_hdr))
+            self.assertFalse(os.path.exists(play_dir / "deadbeef.session.json"))
+            self.assertFalse(os.path.exists(play_dir / "reusedpid.session.json"))
+        finally:
+            for p in (orphan_proc, unrelated_proc):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()

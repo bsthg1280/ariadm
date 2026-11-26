@@ -1,121 +1,167 @@
-// AriaDM Popup Script
-const SERVER_URL = "http://127.0.0.1:1001";
+// AriaDM Mini Popup (FR-09, FR-25, MV3 ES Module, zero innerHTML)
+import { createApiClient } from "./lib/api.js";
+import { clearNode, el } from "./lib/dom.js";
+import { buildCliCommand } from "./lib/format.js";
+import { loadPrefs } from "./lib/prefs.js";
+import { isPlayableStream } from "./lib/streams.js";
+
+function openManager(route = "") {
+  chrome.runtime.sendMessage({ action: "open_manager", route }, () => {
+    window.close();
+  });
+}
+
+function getCookies(url) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "get_cookies", url }, (resp) => {
+      if (chrome.runtime.lastError) resolve("");
+      else resolve(resp?.cookies || "");
+    });
+  });
+}
+
+function getTabMedia(tabId) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "get_media", tabId }, (resp) => {
+      if (chrome.runtime.lastError) resolve([]);
+      else resolve(Array.isArray(resp?.media) ? resp.media : []);
+    });
+  });
+}
 
 document.addEventListener("DOMContentLoaded", async () => {
   const container = document.getElementById("media-list");
   const countBadge = document.getElementById("count-badge");
-  const btnOpenGui = document.getElementById("btn-open-gui");
+  const daemonDot = document.getElementById("daemon-dot");
+  const offlineBar = document.getElementById("offline-bar");
 
-  if (btnOpenGui) {
-    btnOpenGui.addEventListener("click", () => {
-      fetch(`${SERVER_URL}/api/open_gui`, { method: "POST" }).catch(() => {});
-    });
+  document.getElementById("btn-open-manager").addEventListener("click", () => openManager(""));
+  document.getElementById("btn-add-url").addEventListener("click", () => openManager("#/tasks?add=1"));
+  document.getElementById("btn-open-streams").addEventListener("click", () => openManager("#/streams"));
+
+  const prefs = await loadPrefs();
+  const api = createApiClient({ getConfig: () => prefs, timeoutMs: 1500 });
+
+  let online = false;
+  let hasPlayer = false;
+  let defaultDir = "";
+  try {
+    const [health, cfg] = await Promise.all([
+      api.health(),
+      api.settings().catch(() => null),
+    ]);
+    online = true;
+    hasPlayer = Array.isArray(health?.players) && health.players.length > 0;
+    defaultDir = cfg?.download_dir || "";
+    const eng = health?.engines || {};
+    const degraded = !eng.aria2c || !eng.ytdlp || !eng.ffmpeg;
+    daemonDot.className = degraded ? "status-dot degraded" : "status-dot online";
+    daemonDot.title = degraded ? `Daemon thiếu engine (v${health.version})` : `Daemon OK (v${health.version})`;
+    offlineBar.hidden = true;
+  } catch {
+    online = false;
+    daemonDot.className = "status-dot offline";
+    daemonDot.title = "Daemon offline";
+    offlineBar.hidden = false;
   }
 
-  // Lấy tab hiện tại
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) return;
+  const list = tab && Number.isInteger(tab.id) ? await getTabMedia(tab.id) : [];
+  countBadge.textContent = String(list.length);
 
-  // Yêu cầu background gửi danh sách media
-  chrome.runtime.sendMessage({ action: "get_media", tabId: tab.id }, (response) => {
-    const list = (response && response.media) || [];
-    countBadge.textContent = list.length;
+  clearNode(container);
+  if (list.length === 0) {
+    container.appendChild(el("div", { className: "empty-state" },
+      el("div", { text: "Không tìm thấy media trên trang này." }),
+      el("button", {
+        className: "btn-primary",
+        type: "button",
+        onClick: () => openManager("#/tasks?add=1"),
+      }, "Dán URL để tải")
+    ));
+    return;
+  }
 
-    if (list.length === 0) return;
+  for (const item of list.slice(-10).reverse()) {
+    const title = item.title || "Tập tin";
+    const playable = isPlayableStream(item);
+    const cli = buildCliCommand({ url: item.url, referer: item.pageUrl || tab?.url || "", filename: title }, defaultDir);
 
-    container.innerHTML = "";
-    list.forEach((item, index) => {
-      const card = document.createElement("div");
-      card.className = "media-card";
+    const btnPlay = el("button", {
+      className: "btn-play",
+      type: "button",
+      disabled: !online || !hasPlayer || !playable,
+      title: !online ? "Daemon offline" : !hasPlayer ? "Chưa cài mpv / Celluloid / VLC" : !playable ? "Không phát được loại file này" : "Phát ngay",
+    }, "▶");
 
-      const title = item.title || "Video Stream";
-      const shortUrl = item.url.length > 55 ? item.url.slice(0, 52) + "..." : item.url;
-      const res = item.resolution && item.resolution !== "--" ? item.resolution : "1080p";
-      const sz = item.size && item.size !== "--" ? item.size : "--";
-      const type = item.type || "Video";
-
-      card.innerHTML = `
-        <div class="media-title">${escapeHtml(title)}</div>
-        <div class="tags-row">
-          <span class="tag tag-res">📺 ${escapeHtml(res)}</span>
-          <span class="tag tag-size">💾 ${escapeHtml(sz)}</span>
-          <span class="tag tag-type">${escapeHtml(type)}</span>
-        </div>
-        <div class="media-url" title="${escapeHtml(item.url)}">${escapeHtml(shortUrl)}</div>
-        <div class="btn-row">
-          <button class="btn-download" data-idx="${index}">
-            ⚡ Tải Aria2c (16 luồng)
-          </button>
-          <button class="btn-copy" data-url="${escapeHtml(item.url)}" title="Copy Link Stream">
-            📋 Link
-          </button>
-          <button class="btn-cli" data-url="${escapeHtml(item.url)}" title="Copy lệnh terminal AriaDM">
-            💻 CLI
-          </button>
-        </div>
-      `;
-
-      // Xử lý nút Tải
-      const btnDownload = card.querySelector(".btn-download");
-      btnDownload.addEventListener("click", () => {
-        btnDownload.disabled = true;
-        btnDownload.textContent = "⏳ Đang gửi sang Aria2c...";
-        btnDownload.style.background = "#ffa000";
-
-        fetch(`${SERVER_URL}/download`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: item.url,
-            referer: item.pageUrl || tab.url,
-            mode: "aria2",
-            filename: title
-          })
-        })
-        .then(r => r.json())
-        .then(data => {
-          btnDownload.textContent = "🚀 Đang tải với 16 luồng!";
-          btnDownload.style.background = "#2e7d32";
-          setTimeout(() => {
-            btnDownload.disabled = false;
-            btnDownload.textContent = "⚡ Tải Lại";
-            btnDownload.style.background = "#1976D2";
-          }, 3500);
-        })
-        .catch(err => {
-          btnDownload.textContent = "❌ Lỗi kết nối Daemon";
-          btnDownload.style.background = "#c62828";
-          btnDownload.disabled = false;
+    btnPlay.addEventListener("click", async () => {
+      btnPlay.disabled = true;
+      btnPlay.textContent = "⏳";
+      try {
+        const cookies = await getCookies(item.url);
+        await api.play({
+          url: item.url,
+          referer: item.pageUrl || tab?.url || "",
+          title,
+          cookies,
+          ua: navigator.userAgent,
         });
-      });
-
-      // Xử lý nút Copy Link
-      const btnCopy = card.querySelector(".btn-copy");
-      btnCopy.addEventListener("click", () => {
-        navigator.clipboard.writeText(item.url);
-        btnCopy.textContent = "✅ Đã chép";
-        setTimeout(() => btnCopy.textContent = "📋 Link", 2000);
-      });
-
-      // Xử lý nút Copy Lệnh CLI
-      const btnCli = card.querySelector(".btn-cli");
-      btnCli.addEventListener("click", () => {
-        const cmd = `ariadm "${item.url}"`;
-        navigator.clipboard.writeText(cmd);
-        btnCli.textContent = "✅ Đã chép";
-        setTimeout(() => btnCli.textContent = "💻 CLI", 2000);
-      });
-
-      container.appendChild(card);
+        btnPlay.textContent = "✓";
+      } catch {
+        btnPlay.textContent = "!";
+      } finally {
+        setTimeout(() => {
+          btnPlay.textContent = "▶";
+          btnPlay.disabled = !online || !hasPlayer || !playable;
+        }, 2000);
+      }
     });
-  });
-});
 
-function escapeHtml(str) {
-  return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
+    const btnDownload = el("button", {
+      className: "btn-primary btn-grow",
+      type: "button",
+      disabled: !online,
+      title: online ? "Tải qua daemon" : "Daemon offline",
+    }, "Tải");
+
+    btnDownload.addEventListener("click", async () => {
+      btnDownload.disabled = true;
+      btnDownload.textContent = "Đang gửi...";
+      try {
+        const cookies = await getCookies(item.url);
+        await api.download({
+          url: item.url,
+          referer: item.pageUrl || tab?.url || "",
+          filename: title,
+          cookies,
+          ua: navigator.userAgent,
+        });
+        btnDownload.textContent = "Đã gửi";
+      } catch {
+        btnDownload.textContent = "Lỗi daemon";
+      } finally {
+        setTimeout(() => {
+          btnDownload.textContent = "Tải";
+          btnDownload.disabled = !online;
+        }, 2500);
+      }
+    });
+
+    const btnCli = el("button", { type: "button", title: "Copy lệnh CLI" }, "CLI");
+    btnCli.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(cli).catch(() => {});
+      btnCli.textContent = "✓";
+      setTimeout(() => { btnCli.textContent = "CLI"; }, 1500);
+    });
+
+    container.appendChild(el("div", { className: "media-card" },
+      el("div", { className: "media-title", text: title }),
+      el("div", { className: "tags-row" },
+        el("span", { className: "tag", text: item.type || "File" }),
+        item.resolution && item.resolution !== "--" ? el("span", { className: "tag", text: item.resolution }) : null,
+        el("span", { className: "tag", text: item.size || "--" })
+      ),
+      el("div", { className: "btn-row" }, btnPlay, btnDownload, btnCli)
+    ));
+  }
+});

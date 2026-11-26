@@ -1,360 +1,562 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-AriaDM - Web Video Sniffer & Extractor Engine
-Tự động phân tích trang web và bóc tách luồng video chất lượng cao (YouTube, VLXX, Motchill, HLS/DASH/MP4).
+"""Resolve router: yt-dlp -> static HTTP -> Playwright browser.
+
+This module replaces the old guess-based extractors. It never invents a
+resolution: variants come from yt-dlp metadata or from a real master playlist.
 """
 
-import sys
+from __future__ import annotations
+
+import gzip
+import html as html_lib
+import json
 import os
 import re
-import json
-import urllib.request
-import urllib.parse
 import shutil
 import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass
+from typing import Any, Callable
 
-DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+from cli.browser_sniffer import BrowserSniffer, SniffResult
+from cli.hls import Variant, estimate_size, probe_playlist
+from cli.report import AriaDMError
+from cli.util import (
+    format_bytes,
+    has_direct_ext,
+    host_of,
+    validate_url,
+)
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+YTDLP_HOSTS = (
+    "youtube.com", "youtu.be", "youtube-nocookie.com",
+    "tiktok.com", "facebook.com", "fb.watch", "instagram.com",
+    "twitter.com", "x.com", "bilibili.com", "vimeo.com",
+    "dailymotion.com", "twitch.tv", "soundcloud.com",
+    "drive.google.com", "reddit.com", "v.redd.it", "ok.ru",
+    "vk.com", "streamable.com", "rumble.com", "kick.com",
+)
+
+_MEDIA_RE = re.compile(
+    r"https?://[^\s\"'<>\\]+?\.(?:m3u8|mpd|mp4|webm|m4v|mov|mkv|zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|deb|rpm|exe|msi|apk|pdf|mp3|flac)(?:\?[^\s\"'<>\\]*)?",
+    re.I,
+)
+_MEDIA_REL_RE = re.compile(
+    r"[\"'(]([^\"'()\s<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mov|mkv|zip|rar|7z|tar|gz|bz2|xz|iso|img|dmg|deb|rpm|exe|msi|apk|pdf|mp3|flac)(?:\?[^\"'()\s<>]*)?)",
+    re.I,
+)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
 
-def format_bytes(b):
-    if not b or b <= 0:
-        return "--"
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-        if b < 1024.0:
-            return f"{b:.1f} {unit}"
-        b /= 1024.0
-    return f"{b:.1f} PB"
+@dataclass
+class ResolveResult:
+    url: str
+    final_url: str
+    title: str
+    referer: str
+    user_agent: str
+    cookies: str
+    variants: list[Variant]
+    engine: str
+    challenge: str | None = None
+    session_used: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "final_url": self.final_url,
+            "title": self.title,
+            "engine": self.engine,
+            "challenge": self.challenge,
+            "session_used": self.session_used,
+            "variants": [v.to_dict() for v in self.variants],
+        }
+
+
+def _fetch_bytes(url: str, *, referer: str | None = None, user_agent: str = DEFAULT_UA,
+                 timeout: float = 10.0, cookies: str | None = None) -> tuple[bytes, str]:
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+        "Accept-Encoding": "identity",
+    }
+    if referer:
+        headers["Referer"] = referer
+    if cookies:
+        headers["Cookie"] = cookies
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        encoding = (resp.headers.get("Content-Encoding") or "").lower()
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+        elif encoding == "deflate":
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+        content_type = (resp.headers.get_content_type() or "").lower()
+        charset = resp.headers.get_content_charset() or "utf-8"
+        return raw, f"{content_type}; charset={charset}"
+
+
+def _decode(raw: bytes, content_type: str) -> str:
+    match = re.search(r"charset=([\w-]+)", content_type or "", re.I)
+    charset = match.group(1) if match else "utf-8"
+    try:
+        return raw.decode(charset, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def _clean_title(raw: str) -> str:
+    title = re.sub(r"\s+", " ", html_lib.unescape(raw or "")).strip()
+    return title[:200] or "Video"
 
 
 class VideoSniffer:
-    def __init__(self, ua=DEFAULT_UA):
-        self.ua = ua
+    def __init__(
+        self,
+        ua: str = DEFAULT_UA,
+        *,
+        engine: str = "auto",
+        timeout: float = 30,
+        no_browser: bool = False,
+        headless: bool | str = "auto",
+        headed_ok: bool = False,
+        cdp_url: str | None = None,
+        profile_dir: str | None = None,
+        cookies_file: str | None = None,
+        cookies_from_browser: str | None = None,
+        click: str | None = None,
+        no_cache: bool = False,
+        ephemeral: bool = False,
+        proxy: str | None = None,
+        allow_private: bool = False,
+        verbose: bool = False,
+        log: Callable[[str], None] | None = None,
+        browser_sniffer: BrowserSniffer | None = None,
+    ):
+        self.ua = ua or DEFAULT_UA
+        self.engine = (engine or "auto").lower()
+        self.timeout = float(timeout)
+        self.no_browser = bool(no_browser)
+        self.headless = headless
+        self.headed_ok = bool(headed_ok)
+        self.cdp_url = cdp_url
+        self.profile_dir = profile_dir
+        self.cookies_file = cookies_file
+        self.cookies_from_browser = cookies_from_browser
+        self.click = click
+        self.no_cache = no_cache
+        self.ephemeral = ephemeral
+        self.proxy = proxy
+        self.allow_private = allow_private
+        self.verbose = verbose
+        self._log_cb = log or (lambda _msg: None)
+        self._browser = browser_sniffer
+        self._owns_browser = browser_sniffer is None
+        self._browser_lock = threading.Lock()
+        self._local = threading.local()
+        self._last_ytdlp_error = ""
 
-    def fetch_url(self, url, headers=None, method='GET', data=None, timeout=8):
-        h = {'User-Agent': self.ua}
-        if headers:
-            h.update(headers)
-        req = urllib.request.Request(url, headers=h, method=method, data=data)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode('utf-8', errors='ignore')
+    @property
+    def last_challenge(self) -> str | None:
+        return getattr(self._local, "challenge", None)
 
-    def analyze(self, page_url):
-        """Phân tích trang web và trả về thông tin các luồng tải."""
-        page_url = page_url.strip()
-        u_lower = page_url.lower()
+    @last_challenge.setter
+    def last_challenge(self, value: str | None) -> None:
+        self._local.challenge = value
 
-        # 0. Hỗ trợ BitTorrent & Magnet Link (Aria2 Native)
-        if u_lower.startswith("magnet:?") or u_lower.endswith(".torrent"):
-            dn_match = re.search(r'[?&]dn=([^&]+)', page_url)
-            torrent_name = urllib.parse.unquote(dn_match.group(1)).replace("+", " ") if dn_match else "BitTorrent Download"
-            return {
-                "url": page_url,
-                "title": torrent_name,
-                "engine": "torrent",
-                "referer": "",
-                "formats": [
-                    {
-                        "id": "1",
-                        "resolution": "P2P Swarm",
-                        "height": 9999,
-                        "size": "Tự động phân bổ",
-                        "ext": "torrent",
-                        "stream_url": page_url,
-                        "type": "BitTorrent"
-                    }
-                ]
-            }
+    # ------------------------------------------------------------------ public
+    def resolve(self, page_url: str, quality: str = "best", retries: int = 2) -> ResolveResult:
+        try:
+            page_url = validate_url(page_url.strip(), allow_private=self.allow_private)
+        except ValueError as exc:
+            raise AriaDMError("USAGE", str(exc)) from exc
+        self.last_challenge = None
 
-        # 1. YouTube & các nền tảng lớn được hỗ trợ chính quy
-        if any(d in u_lower for d in ("youtube.com", "youtu.be", "tiktok.com", "facebook.com", "fb.watch", "twitter.com", "x.com", "bilibili.com", "missav.ws")):
-            info = self._analyze_via_ytdlp(page_url)
-            if info and info.get("formats"):
-                return info
+        if page_url.lower().startswith("magnet:") or page_url.lower().endswith(".torrent"):
+            return self._resolve_torrent(page_url)
 
-        # 2. Phân tích chuyên biệt: VLXX.net
-        if "vlxx.net" in u_lower:
-            info = self._analyze_vlxx(page_url)
-            if info and info.get("formats"):
-                return info
+        if self.engine == "browser":
+            return self._resolve_browser(page_url)
+        if self.engine == "ytdlp":
+            result = self._resolve_ytdlp(page_url)
+            if result:
+                return result
+            raise AriaDMError("NO_STREAM", self._last_ytdlp_error or "yt-dlp found no video formats")
+        if self.engine == "http":
+            result = self._resolve_http(page_url)
+            if result:
+                return result
+            if self.last_challenge:
+                raise AriaDMError("CLOUDFLARE", "static HTTP request hit a challenge")
+            raise AriaDMError("NO_STREAM", "no media URL found in HTML")
 
-        # 3. Phân tích chuyên biệt: Motchill
-        if "motchill" in u_lower:
-            info = self._analyze_motchill(page_url)
-            if info and info.get("formats"):
-                return info
+        # auto: cheap engines first, browser last.
+        host = host_of(page_url)
+        known_extractor = any(host == known or host.endswith("." + known)
+                              for known in YTDLP_HOSTS)
+        if known_extractor:
+            result = self._resolve_ytdlp(page_url)
+            if result and result.variants:
+                return result
+            # HTML on these sites is a shell; regex fallback only produces
+            # placeholders like /manifest.webm. Go straight to the browser.
+            if self.no_browser:
+                raise AriaDMError("NO_STREAM",
+                                  self._last_ytdlp_error or "yt-dlp found no video formats")
+            return self._resolve_browser(page_url)
 
-        # 4. Quét Web Tổng Quát (Generic Web Sniffer)
-        info = self._analyze_generic_web(page_url)
-        if info and info.get("formats"):
-            return info
+        for attempt in range(max(1, int(retries) + 1)):
+            result = self._resolve_http(page_url)
+            if result and result.variants:
+                return result
+            if self.last_challenge:
+                break
+            if attempt < retries:
+                time.sleep(0.4)
 
-        # 5. Fallback cuối cùng: Thử yt-dlp generic extractor
-        fallback = self._analyze_via_ytdlp(page_url)
-        if fallback and fallback.get("formats"):
-            return fallback
+        if self.no_browser:
+            if self.last_challenge:
+                raise AriaDMError("CLOUDFLARE", "challenge detected; browser disabled")
+            raise AriaDMError("NO_STREAM", "no stream found (browser disabled)")
 
-        return {
-            "url": page_url,
-            "title": "Không tìm thấy luồng",
-            "formats": [],
-            "error": "Không thể trích xuất luồng video từ trang web này."
-        }
+        return self._resolve_browser(page_url)
 
-    # -------------------------------------------------------------
-    # 1. YouTube / Nền tảng video lớn (yt-dlp)
-    # -------------------------------------------------------------
-    def _analyze_via_ytdlp(self, page_url):
-        ytdlp_bin = shutil.which("yt-dlp") or os.path.expanduser("~/.local/bin/yt-dlp")
-        if not ytdlp_bin:
+    def close(self) -> None:
+        if self._browser is not None and self._owns_browser:
+            self._browser.close()
+        self._browser = None
+
+    # -------------------------------------------------------------- torrent
+    def _resolve_torrent(self, url: str) -> ResolveResult:
+        title = "BitTorrent"
+        if url.lower().startswith("magnet:"):
+            match = re.search(r"[?&]dn=([^&]+)", url)
+            if match:
+                title = urllib.parse.unquote_plus(match.group(1))
+        variant = Variant(url=url, kind="torrent", name="P2P Swarm", height=None)
+        return ResolveResult(
+            url=url, final_url=url, title=title, referer="",
+            user_agent=self.ua, cookies="", variants=[variant], engine="torrent",
+        )
+
+    # --------------------------------------------------------------- yt-dlp
+    def _resolve_ytdlp(self, page_url: str) -> ResolveResult | None:
+        ytdlp = shutil.which("yt-dlp") or (
+            os.path.expanduser("~/.local/bin/yt-dlp")
+            if os.path.exists(os.path.expanduser("~/.local/bin/yt-dlp")) else None
+        )
+        if not ytdlp:
+            self._last_ytdlp_error = "yt-dlp not found"
             return None
-
         cmd = [
-            ytdlp_bin,
+            ytdlp,
             "--no-download",
             "--dump-json",
             "--no-playlist",
-            page_url
+            "--no-warnings",
+            "--socket-timeout", str(max(5, int(self.timeout))),
+            page_url,
         ]
+        if any(h in page_url for h in YTDLP_HOSTS[:3]):
+            cmd[-1:-1] = ["--remote-components", "ejs:github"]
+        if self.cookies_file:
+            cmd[-1:-1] = ["--cookies", self.cookies_file]
+        elif self.cookies_from_browser:
+            cmd[-1:-1] = ["--cookies-from-browser", self.cookies_from_browser]
+        self._log(f"yt-dlp resolve: {page_url}")
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
-            if p.returncode != 0 or not p.stdout.strip():
-                return None
-            data = json.loads(p.stdout)
-            title = data.get("title", "Video")
-            formats_raw = data.get("formats", [])
-
-            # Gom các chất lượng video tốt nhất (1080p, 720p, 480p...)
-            res_map = {}
-            for f in formats_raw:
-                vcodec = f.get("vcodec", "none")
-                if vcodec == "none":
-                    continue
-                height = f.get("height")
-                if not height:
-                    continue
-                res_key = f"{height}p"
-                sz = f.get("filesize") or f.get("filesize_approx") or 0
-                
-                # Ưu tiên mp4 hoặc format có bitrate tốt hơn
-                if res_key not in res_map or (sz and sz > res_map[res_key]["raw_size"]):
-                    res_map[res_key] = {
-                        "id": f.get("format_id"),
-                        "resolution": f"{height}p ({f.get('width', 0)}x{height})",
-                        "height": height,
-                        "size": format_bytes(sz) if sz else "--",
-                        "raw_size": sz,
-                        "ext": "mp4",
-                        "stream_url": page_url, # Dùng page_url để yt-dlp tải kèm audio
-                        "format_arg": f"bestvideo[height<={height}]+bestaudio/best[height<={height}]",
-                        "type": "YTDL"
-                    }
-
-            # Sắp xếp từ độ phân giải cao nhất xuống thấp nhất
-            sorted_formats = sorted(res_map.values(), key=lambda x: x["height"], reverse=True)
-            return {
-                "url": page_url,
-                "title": title,
-                "engine": "yt-dlp",
-                "referer": page_url,
-                "formats": sorted_formats
-            }
-        except Exception:
-            return None
-
-    # -------------------------------------------------------------
-    # 2. VLXX.net Sniffer
-    # -------------------------------------------------------------
-    def _analyze_vlxx(self, page_url):
-        try:
-            html = self.fetch_url(page_url)
-            # Tìm vid
-            m_vid = re.search(r'var\s+vid\s*=\s*(\d+)', html)
-            m_title = re.search(r'<title>(.*?)</title>', html, re.I)
-            title = m_title.group(1).replace("- VLXX.COM", "").strip() if m_title else "VLXX Video"
-
-            if not m_vid:
-                return None
-            vid = m_vid.group(1)
-
-            # Gọi POST ajax.php để lấy embed iframe
-            post_data = urllib.parse.urlencode({
-                'vlxx_server': 1,
-                'id': int(vid),
-                'server': 1
-            }).encode('utf-8')
-            ajax_resp = self.fetch_url(
-                "https://vlxx.net/ajax.php",
-                headers={
-                    'Referer': page_url,
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
-                },
-                method='POST',
-                data=post_data
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=max(30, self.timeout * 2 + 10),
             )
-            ajax_json = json.loads(ajax_resp)
-            player_html = ajax_json.get("player", "")
-            m_iframe = re.search(r'src=[\"\']([^\"\']+)[\"\']', player_html)
-            if not m_iframe:
-                return None
-            embed_url = m_iframe.group(1)
-
-            # Tải iframe embed để lấy manifest .vl
-            embed_html = self.fetch_url(embed_url, headers={'Referer': 'https://vlxx.net/'})
-            m_src = re.search(r'window\.__SRC\s*=\s*(\[.*?\]);', embed_html)
-            if not m_src:
-                return None
-            src_arr = json.loads(m_src.group(1))
-            manifest_url = src_arr[0].get("file") if src_arr else None
-            if not manifest_url:
-                return None
-
-            # Đọc manifest .vl để tính dung lượng & số segments
-            manifest_text = self.fetch_url(manifest_url, headers={'Referer': 'https://play.vlstream.net/'})
-            durations = [float(x) for x in re.findall(r'#EXTINF:([\d\.]+)', manifest_text)]
-            total_duration = sum(durations)
-            segments = re.findall(r'^(https?://[^\r\n]+)', manifest_text, re.M)
-            est_size_str = "--"
-            if segments:
-                # Lấy mẫu phân đoạn ở giữa (tránh đoạn intro/cảnh đen tĩnh đầu phim bị lệch bitrate)
-                mid_idx = len(segments) // 2
-                sample_url = segments[mid_idx]
-                try:
-                    req_mid = urllib.request.Request(sample_url, headers={'User-Agent': self.ua, 'Referer': 'https://play.vlstream.net/'})
-                    with urllib.request.urlopen(req_mid, timeout=4) as sr:
-                        sample_bytes = len(sr.read(1024 * 1024 * 10))
-                        if sample_bytes > 0:
-                            est_bytes = sample_bytes * len(segments)
-                            est_size_str = format_bytes(est_bytes)
-                except Exception:
-                    pass
-            if est_size_str == "--" and total_duration > 0:
-                # Ước tính theo bitrate Full HD chuẩn 2.8 Mbps
-                est_bytes = total_duration * 2.8 * 1000 * 1000 / 8
-                est_size_str = format_bytes(est_bytes)
-
-            return {
-                "url": page_url,
-                "title": title,
-                "engine": "vlxx",
-                "referer": "https://play.vlstream.net/",
-                "formats": [
-                    {
-                        "id": "1",
-                        "resolution": "1080p (Full HD)",
-                        "height": 1080,
-                        "size": est_size_str,
-                        "duration": f"{int(total_duration//60)}:{int(total_duration%60):02d}",
-                        "ext": "mp4",
-                        "stream_url": manifest_url,
-                        "type": "HLS (.vl)"
-                    }
-                ]
-            }
-        except Exception as e:
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            self._log(f"yt-dlp failed: {exc}")
+            self._last_ytdlp_error = f"yt-dlp failed: {exc}"
+            return None
+        if proc.returncode != 0 or not proc.stdout.strip():
+            self._log(f"yt-dlp exit {proc.returncode}")
+            error_lines = (proc.stderr or "").strip().splitlines()
+            self._last_ytdlp_error = error_lines[-1] if error_lines else f"yt-dlp exit {proc.returncode}"
+            return None
+        try:
+            data = json.loads(proc.stdout.splitlines()[0])
+        except ValueError:
             return None
 
-    # -------------------------------------------------------------
-    # 3. Motchill Sniffer
-    # -------------------------------------------------------------
-    def _analyze_motchill(self, page_url):
-        try:
-            html = self.fetch_url(page_url)
-            m_title = re.search(r'<title>(.*?)</title>', html, re.I)
-            title = m_title.group(1).replace("- Motchill", "").strip() if m_title else "Motchill Video"
+        title = _clean_title(data.get("title") or "Video")
+        variants: list[Variant] = []
+        best_by_height: dict[int, Variant] = {}
+        for fmt in data.get("formats") or []:
+            if fmt.get("vcodec") in (None, "none"):
+                continue
+            height = fmt.get("height")
+            if not height:
+                continue
+            height = int(height)
+            size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+            variant = Variant(
+                url=page_url,
+                height=height,
+                width=fmt.get("width"),
+                bandwidth=int(fmt.get("tbr") * 1000) if fmt.get("tbr") else None,
+                codecs=fmt.get("vcodec"),
+                kind="ytdlp",
+                name=fmt.get("format_note") or fmt.get("format_id"),
+                format_id=str(fmt.get("format_id")) if fmt.get("format_id") else None,
+                ext=fmt.get("ext"),
+                filesize=int(size) if size else None,
+                duration=float(data.get("duration")) if data.get("duration") else None,
+            )
+            previous = best_by_height.get(height)
+            if previous is None or (variant.filesize or 0) > (previous.filesize or 0):
+                best_by_height[height] = variant
+        variants = sorted(best_by_height.values(), key=lambda v: v.height or 0, reverse=True)
 
-            # Tìm server VSMov (server chuẩn nhất không bị khóa token)
-            m_vsmov = re.search(r'data-source=[\"\']vsmov[\"\'][^>]*data-link=[\"\']([^\"\']+)[\"\']', html)
-            if not m_vsmov:
-                # Thử tìm link vsmov trực tiếp
-                m_vsmov = re.search(r'(https?://[^\s\"\'<>]+streamvsmov\.com/video/[a-zA-Z0-9\-]+)', html)
+        if not variants and data.get("url"):
+            variants.append(Variant(
+                url=data["url"], height=data.get("height"), width=data.get("width"),
+                kind="file", ext=data.get("ext"),
+                filesize=data.get("filesize") or data.get("filesize_approx"),
+                duration=data.get("duration"),
+            ))
 
-            if m_vsmov:
-                vsmov_url = m_vsmov.group(1)
-                video_hash = vsmov_url.split("/")[-1]
-                vsmov_host = urllib.parse.urlparse(vsmov_url).netloc
-                master_url = f"https://{vsmov_host}/stream/{video_hash}/master.m3u8"
-                
-                # Thử đọc master.m3u8
-                m3u8_text = self.fetch_url(master_url, headers={'Referer': 'https://motchillve.im/'})
-                durations = [float(x) for x in re.findall(r'#EXTINF:([\d\.]+)', m3u8_text)]
-                est_size = format_bytes(len(durations) * 600 * 1024) if durations else "~450 MB"
-                
-                return {
-                    "url": page_url,
-                    "title": title,
-                    "engine": "motchill",
-                    "referer": "https://motchillve.im/",
-                    "formats": [
-                        {
-                            "id": "1",
-                            "resolution": "1080p (Full HD)",
-                            "height": 1080,
-                            "size": est_size,
-                            "ext": "mp4",
-                            "stream_url": master_url,
-                            "type": "HLS (VSMov)"
-                        }
-                    ]
-                }
-        except Exception:
-            pass
-        return None
+        if not variants:
+            return None
+        return ResolveResult(
+            url=page_url, final_url=data.get("webpage_url") or page_url,
+            title=title, referer=page_url, user_agent=self.ua, cookies="",
+            variants=variants, engine="yt-dlp",
+        )
 
-    # -------------------------------------------------------------
-    # 4. Quét Web Tổng Quát (Generic Web Sniffer)
-    # -------------------------------------------------------------
-    def _analyze_generic_web(self, page_url):
-        try:
-            html = self.fetch_url(page_url)
-            m_title = re.search(r'<title>(.*?)</title>', html, re.I)
-            title = m_title.group(1).strip() if m_title else "Video"
+    # ------------------------------------------------------------------ http
+    def _resolve_http(self, page_url: str) -> ResolveResult | None:
+        parsed = urllib.parse.urlparse(page_url)
+        path = parsed.path.lower()
+        headers = {"Referer": page_url, "User-Agent": self.ua}
 
-            # Quét các link m3u8, mpd, mp4
-            streams_found = re.findall(r'(https?://[^\s\"\'<>]+\.(?:m3u8|mpd|mp4|webm|vl)[^\s\"\'<>]*)', html)
-            if not streams_found:
+        # Direct playlist/file URL: do not download a 1 GB file just to sniff it.
+        if path.endswith((".m3u8", ".vl")):
+            playlist_title = os.path.splitext(os.path.basename(path))[0] or "Video"
+            try:
+                info = probe_playlist(page_url, headers=headers, timeout=self.timeout)
+            except Exception as exc:
+                self._log(f"playlist probe failed: {exc}")
                 return None
+            if info.kind == "master" and info.variants:
+                return ResolveResult(
+                    url=page_url, final_url=page_url, title=playlist_title,
+                    referer=page_url, user_agent=self.ua, cookies="",
+                    variants=info.variants, engine="http",
+                )
+            if info.kind == "media":
+                return ResolveResult(
+                    url=page_url, final_url=page_url, title=playlist_title,
+                    referer=page_url, user_agent=self.ua, cookies="",
+                    variants=[Variant(url=page_url, kind="hls", duration=info.duration)],
+                    engine="http",
+                )
+            return None
+        if path.endswith(".mpd"):
+            return ResolveResult(
+                url=page_url, final_url=page_url,
+                title=os.path.splitext(os.path.basename(path))[0] or "Video",
+                referer=page_url, user_agent=self.ua, cookies="",
+                variants=[Variant(url=page_url, kind="dash")], engine="http",
+            )
+        if has_direct_ext(path):
+            ext = os.path.splitext(path)[1].lstrip(".").lower() or None
+            title = os.path.splitext(os.path.basename(path))[0] or "File"
+            return ResolveResult(
+                url=page_url, final_url=page_url,
+                title=title,
+                referer=page_url, user_agent=self.ua, cookies="",
+                variants=[Variant(url=page_url, kind="file", ext=ext)],
+                engine="http",
+            )
 
-            formats = []
-            idx = 1
-            for s_url in list(dict.fromkeys(streams_found))[:5]:
-                # Phân tích HLS nếu có
-                clean_s = s_url.split("?")[0].lower()
-                res = "1080p"
-                sz = "--"
-                stype = "Video"
-                if clean_s.endswith(".m3u8") or ".m3u8" in clean_s or clean_s.endswith(".vl"):
-                    stype = "HLS"
-                    try:
-                        p_text = self.fetch_url(s_url, headers={'Referer': page_url}, timeout=3)
-                        res_list = re.findall(r'RESOLUTION=(\d+x\d+)', p_text)
-                        if res_list:
-                            res = f"{res_list[-1].split('x')[-1]}p"
-                        durations = [float(d) for d in re.findall(r'#EXTINF:([\d\.]+)', p_text)]
-                        if durations:
-                            sz = format_bytes(len(durations) * 500 * 1024)
-                    except Exception:
-                        pass
-                formats.append({
-                    "id": str(idx),
-                    "resolution": res,
-                    "height": 1080 if "1080" in res else 720,
-                    "size": sz,
-                    "ext": "mp4",
-                    "stream_url": s_url,
-                    "type": stype
-                })
-                idx += 1
+        try:
+            raw, content_type = _fetch_bytes(
+                page_url, referer=page_url, user_agent=self.ua, timeout=self.timeout
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 503):
+                server = (exc.headers.get("Server") or "").lower() if exc.headers else ""
+                if "cloudflare" in server or (exc.headers and exc.headers.get("cf-mitigated")):
+                    self.last_challenge = "cloudflare"
+            self._log(f"HTTP {exc.code}: {page_url}")
+            return None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            self._log(f"HTTP fetch failed: {exc}")
+            return None
 
-            if formats:
-                return {
-                    "url": page_url,
-                    "title": title,
-                    "engine": "generic_web",
-                    "referer": page_url,
-                    "formats": formats
-                }
-        except Exception:
-            pass
-        return None
+        is_binary_type = (
+            content_type.startswith(("video/", "audio/", "image/"))
+            or content_type.lower() in (
+                "application/zip", "application/x-zip-compressed",
+                "application/x-rar", "application/x-7z-compressed",
+                "application/x-tar", "application/gzip", "application/x-bzip2",
+                "application/x-xz", "application/pdf", "application/octet-stream",
+                "application/x-iso9660-image", "application/vnd.android.package-archive",
+                "application/x-msdos-program", "application/x-msdownload",
+                "application/x-debian-package", "application/x-redhat-package-manager",
+            )
+            or "attachment" in content_type.lower()
+        )
+        if is_binary_type:
+            parsed = urllib.parse.urlparse(page_url)
+            ext = os.path.splitext(parsed.path)[1].lstrip(".").lower() or None
+            title = os.path.splitext(os.path.basename(parsed.path))[0] or "Download"
+            return ResolveResult(
+                url=page_url, final_url=page_url, title=title, referer=page_url,
+                user_agent=self.ua, cookies="",
+                variants=[Variant(url=page_url, kind="file", ext=ext)],
+                engine="http",
+            )
+
+        text = _decode(raw, content_type)
+        title_match = _TITLE_RE.search(text)
+        title = _clean_title(title_match.group(1)) if title_match else "Video"
+        # JSON/JS often escapes slashes.
+        text = text.replace("\\/", "/")
+        found = list(_MEDIA_RE.findall(text))
+        for relative in _MEDIA_REL_RE.findall(text):
+            if relative.startswith(("http://", "https://")):
+                continue
+            found.append(urllib.parse.urljoin(page_url, relative))
+        found = list(dict.fromkeys(found))
+        if not found:
+            return None
+
+        headers = {"Referer": page_url, "User-Agent": self.ua}
+        variants: list[Variant] = []
+        for media_url in found[:10]:
+            path = urllib.parse.urlparse(media_url).path.lower()
+            if path.endswith((".m3u8", ".vl")) or ".m3u8" in media_url.lower():
+                try:
+                    info = probe_playlist(media_url, headers=headers, timeout=min(10.0, self.timeout))
+                except Exception as exc:
+                    self._log(f"playlist probe failed: {exc}")
+                    continue
+                if info.kind == "master" and info.variants:
+                    variants.extend(info.variants)
+                elif info.kind == "media":
+                    variants.append(Variant(url=media_url, kind="hls", duration=info.duration))
+                else:
+                    variants.append(Variant(url=media_url, kind="hls"))
+            elif path.endswith(".mpd"):
+                variants.append(Variant(url=media_url, kind="dash"))
+            else:
+                ext = os.path.splitext(path)[1].lstrip(".").lower() or None
+                variants.append(Variant(url=media_url, kind="file", ext=ext))
+
+        if not variants:
+            return None
+        return ResolveResult(
+            url=page_url, final_url=page_url, title=title, referer=page_url,
+            user_agent=self.ua, cookies="", variants=variants, engine="http",
+        )
+
+    # --------------------------------------------------------------- browser
+    def _resolve_browser(self, page_url: str) -> ResolveResult:
+        if self.no_browser:
+            raise AriaDMError("NO_STREAM", "browser engine disabled by --no-browser")
+        with self._browser_lock:
+            sniffer = self._get_browser()
+            try:
+                result: SniffResult = sniffer.sniff(page_url)
+            except AriaDMError:
+                raise
+            except Exception as exc:
+                raise AriaDMError("INTERNAL", f"browser sniff failed: {exc}") from exc
+        self.last_challenge = result.challenge
+        return ResolveResult(
+            url=page_url,
+            final_url=result.final_url or page_url,
+            title=result.title or "Video",
+            referer=result.referer or page_url,
+            user_agent=result.user_agent or self.ua,
+            cookies=result.cookies,
+            variants=result.variants,
+            engine="browser",
+            challenge=result.challenge,
+            session_used=result.session_used,
+        )
+
+    def _get_browser(self) -> BrowserSniffer:
+        if self._browser is None:
+            self._browser = BrowserSniffer(
+                headless=self.headless,
+                profile_dir=self.profile_dir,
+                timeout=self.timeout,
+                headed_ok=self.headed_ok,
+                cdp_url=self.cdp_url,
+                click=self.click,
+                cookies_file=self.cookies_file,
+                ephemeral=self.ephemeral,
+                no_cache=self.no_cache,
+                proxy=self.proxy,
+                allow_private=self.allow_private,
+                verbose=self.verbose,
+                log=self._log,
+            )
+        return self._browser
+
+    # ------------------------------------------------------------ compat API
+    def analyze(self, page_url: str) -> dict[str, Any]:
+        """Legacy dict shape kept for older callers/GUI."""
+        try:
+            result = self.resolve(page_url)
+        except AriaDMError as exc:
+            return {
+                "url": page_url,
+                "title": "No stream",
+                "formats": [],
+                "error": exc.message,
+                "error_code": exc.code,
+            }
+        formats = []
+        for index, variant in enumerate(result.variants, 1):
+            size = variant.filesize or estimate_size(variant.duration, variant.bandwidth)
+            format_arg = None
+            if variant.format_id:
+                format_arg = f"{variant.format_id}+bestaudio/{variant.format_id}/best"
+            formats.append({
+                "id": str(index),
+                "resolution": f"{variant.height}p" if variant.height else variant.label,
+                "height": variant.height or 0,
+                "size": format_bytes(size) if size else "--",
+                "ext": variant.ext or "mp4",
+                "stream_url": variant.url,
+                "format_arg": format_arg,
+                "type": {
+                    "hls": "HLS", "dash": "DASH", "file": "Direct",
+                    "ytdlp": "YTDL", "torrent": "BitTorrent",
+                }.get(variant.kind, variant.kind.upper()),
+                "kind": variant.kind,
+            })
+        return {
+            "url": result.url,
+            "title": result.title,
+            "engine": result.engine,
+            "referer": result.referer,
+            "formats": formats,
+        }
+
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            self._log_cb(message)
