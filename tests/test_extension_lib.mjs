@@ -13,12 +13,14 @@ import {
   buildEndpointUrl,
   buildRequestHeaders,
   createApiClient,
+  isDefaultDaemonUrl,
   validateLoopbackBaseUrl,
 } from "../extension/lib/api.js";
 import {
   classifyResponse,
   isPlayableStream,
   isSegmentRequest,
+  isSubtitleStream,
   mergeStreamLists,
   upsertStreamList,
 } from "../extension/lib/streams.js";
@@ -82,6 +84,10 @@ test("api client: loopback validation, headers, error mapping", async () => {
   assert.equal(validateLoopbackBaseUrl("http://127.0.0.1:8899").ok, true);
   assert.equal(validateLoopbackBaseUrl("http://localhost:8899").ok, true);
   assert.equal(validateLoopbackBaseUrl("https://evil.com").ok, false);
+  assert.equal(isDefaultDaemonUrl("http://127.0.0.1:8899"), true);
+  assert.equal(isDefaultDaemonUrl("http://localhost:8899"), true);
+  assert.equal(isDefaultDaemonUrl("http://127.0.0.1:9999"), false);
+  assert.equal(isDefaultDaemonUrl("https://evil.example:8899"), false);
   assert.equal(buildEndpointUrl("http://127.0.0.1:8899/", "/api/tasks"), "http://127.0.0.1:8899/api/tasks");
 
   const hdrs = buildRequestHeaders("abc-token", true);
@@ -149,4 +155,13 @@ test("streams classification: segments filtered, master replaces variant, dedupe
   assert.equal(isPlayableStream({ url: "https://cdn.ex/master.m3u8", type: "HLS Stream" }), true);
   assert.equal(isPlayableStream({ url: "https://cdn.ex/archive.zip", type: "Archive" }), false);
   assert.equal(isPlayableStream({ url: "magnet:?xt=urn:btih:abc", type: "Torrent" }), false);
+
+  const vttSub = classifyResponse("https://cdn.ex/subs/vi.vtt", [{ name: "content-type", value: "text/vtt" }]);
+  assert.equal(vttSub.category, "subtitle");
+  assert.equal(vttSub.type, "Subtitle (VTT)");
+  const ttSub = classifyResponse("https://www.youtube.com/api/timedtext?v=abc&lang=vi", []);
+  assert.equal(ttSub.category, "subtitle");
+  assert.equal(ttSub.lang, "vi");
+  assert.equal(isSubtitleStream({ url: "https://cdn.ex/movie.srt", type: "Subtitle (SRT)", category: "subtitle" }), true);
+  assert.equal(isPlayableStream({ url: "https://cdn.ex/movie.srt", type: "Subtitle (SRT)", category: "subtitle" }), false);
 });

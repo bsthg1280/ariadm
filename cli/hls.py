@@ -75,9 +75,28 @@ class Variant:
 
 
 @dataclass
+class SubtitleTrack:
+    url: str
+    lang: str | None = None
+    name: str | None = None
+    default: bool = False
+    autoselect: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "url": self.url,
+            "lang": self.lang,
+            "name": self.name,
+            "default": self.default,
+            "autoselect": self.autoselect,
+        }
+
+
+@dataclass
 class PlaylistInfo:
     kind: str  # "master" | "media" | "unknown"
     variants: list[Variant] = field(default_factory=list)
+    subtitles: list[SubtitleTrack] = field(default_factory=list)
     duration: float | None = None
     segments: int | None = None
     live: bool = False
@@ -141,6 +160,36 @@ def parse_master(text: str, base_url: str) -> list[Variant]:
     return variants
 
 
+def parse_master_subtitles(text: str, base_url: str) -> list[SubtitleTrack]:
+    """Extract #EXT-X-MEDIA TYPE=SUBTITLES entries with URIs from an HLS master playlist."""
+    tracks: list[SubtitleTrack] = []
+    seen: set[str] = set()
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("#EXT-X-MEDIA:"):
+            continue
+        attrs = _parse_attrs(line.split(":", 1)[1])
+        if attrs.get("TYPE", "").upper() != "SUBTITLES":
+            continue
+        uri = (attrs.get("URI") or "").strip()
+        if not uri:
+            continue
+        full_url = urljoin(base_url, uri)
+        if full_url in seen:
+            continue
+        seen.add(full_url)
+        tracks.append(
+            SubtitleTrack(
+                url=full_url,
+                lang=(attrs.get("LANGUAGE") or "").strip() or None,
+                name=(attrs.get("NAME") or "").strip() or None,
+                default=attrs.get("DEFAULT", "").upper() == "YES",
+                autoselect=attrs.get("AUTOSELECT", "").upper() == "YES",
+            )
+        )
+    return tracks
+
+
 def parse_media_playlist(text: str) -> tuple[float | None, int, bool]:
     """Return (duration seconds, segment count, is_live)."""
     text = text or ""
@@ -179,7 +228,12 @@ def probe_playlist(url: str, headers: dict[str, str] | None = None,
     """Fetch a playlist URL and classify it as master/media."""
     text = fetch_text(url, headers=headers, timeout=timeout)
     if is_master_playlist(text):
-        return PlaylistInfo(kind="master", variants=parse_master(text, url), text=text)
+        return PlaylistInfo(
+            kind="master",
+            variants=parse_master(text, url),
+            subtitles=parse_master_subtitles(text, url),
+            text=text,
+        )
     if is_media_playlist(text):
         duration, segments, live = parse_media_playlist(text)
         return PlaylistInfo(kind="media", duration=duration, segments=segments, live=live, text=text)

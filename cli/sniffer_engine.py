@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from cli.browser_sniffer import BrowserSniffer, SniffResult
@@ -70,6 +70,7 @@ class ResolveResult:
     engine: str
     challenge: str | None = None
     session_used: bool = False
+    subtitles: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +81,7 @@ class ResolveResult:
             "challenge": self.challenge,
             "session_used": self.session_used,
             "variants": [v.to_dict() for v in self.variants],
+            "subtitles": list(self.subtitles),
         }
 
 
@@ -495,6 +497,7 @@ class VideoSniffer:
             engine="browser",
             challenge=result.challenge,
             session_used=result.session_used,
+            subtitles=list(getattr(result, "subtitles", []) or []),
         )
 
     def _get_browser(self) -> BrowserSniffer:

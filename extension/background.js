@@ -1,7 +1,7 @@
 // AriaDM WebExtension Background Service Worker (Manifest V3, ES Module)
 // Tự động bắt mọi file tải về & video stream đa luồng qua AriaDM Daemon (mặc định 127.0.0.1:8899)
 
-import { buildEndpointUrl, buildRequestHeaders } from "./lib/api.js";
+import { buildEndpointUrl, buildRequestHeaders, isDefaultDaemonUrl } from "./lib/api.js";
 import { loadPrefs } from "./lib/prefs.js";
 import {
   MAX_STREAMS_PER_TAB,
@@ -94,16 +94,60 @@ async function getDaemonConfig() {
   return { baseUrl: prefs.baseUrl, token: prefs.token };
 }
 
+const NATIVE_HOST_NAME = "com.ariadm.daemon";
+let ensureDaemonInFlight = null;
+
+async function ensureDaemonRunning() {
+  const { baseUrl } = await getDaemonConfig();
+  if (!isDefaultDaemonUrl(baseUrl)) {
+    return { ok: false, skipped: true };
+  }
+  if (ensureDaemonInFlight) return ensureDaemonInFlight;
+  ensureDaemonInFlight = new Promise((resolve) => {
+    if (!chrome?.runtime?.sendNativeMessage) {
+      resolve({ ok: false, error: "nativeMessaging unavailable" });
+      return;
+    }
+    try {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, { action: "ensure_daemon" }, (resp) => {
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, error: chrome.runtime.lastError.message || "native host error" });
+        } else {
+          resolve(resp && typeof resp === "object" ? resp : { ok: false });
+        }
+      });
+    } catch (err) {
+      resolve({ ok: false, error: String(err) });
+    }
+  }).finally(() => {
+    ensureDaemonInFlight = null;
+  });
+  return ensureDaemonInFlight;
+}
+
 async function postDaemon(path, payload) {
   const { baseUrl, token } = await getDaemonConfig();
-  try {
+  const send = async () => {
     const res = await fetch(buildEndpointUrl(baseUrl, path), {
       method: "POST",
       headers: buildRequestHeaders(token, true),
       body: JSON.stringify(payload),
     });
     return await res.json().catch(() => null);
+  };
+  try {
+    return await send();
   } catch {
+    if ((path === "/download" || path === "/api/batch_download") && isDefaultDaemonUrl(baseUrl)) {
+      const started = await ensureDaemonRunning();
+      if (started?.ok) {
+        try {
+          return await send();
+        } catch {
+          return null;
+        }
+      }
+    }
     return null;
   }
 }
@@ -119,6 +163,7 @@ async function getCookiesForUrl(url) {
 }
 
 async function openManagerTab(route = "") {
+  ensureDaemonRunning().catch(() => {});
   const appBase = chrome.runtime.getURL("app.html");
   const targetUrl = route ? `${appBase}${route.startsWith("#") ? route : `#${route}`}` : appBase;
   try {
@@ -322,6 +367,10 @@ function recordTabStream(tabId, entry, { syncDaemon = true } = {}) {
         url: entry.url,
         referer: entry.pageUrl || "",
         filename: entry.title || "",
+        kind: entry.category === "subtitle" ? "subtitle" : undefined,
+        category: entry.category || "",
+        lang: entry.lang || "",
+        label: entry.label || "",
         resolution: entry.resolution || "--",
         size: entry.size || "--",
       }).catch(() => {});
@@ -366,6 +415,8 @@ chrome.webRequest.onHeadersReceived.addListener(
         const entry = {
           url: details.url,
           type: classified.type,
+          category: classified.category,
+          lang: classified.lang || "",
           title: tab.title || "Download Item",
           pageUrl: tab.url || "",
           resolution: classified.resolution,
@@ -440,6 +491,72 @@ async function readAllTabStreams() {
   return merged;
 }
 
+function extractDomSubtitleTracks() {
+  const tracks = [];
+  const seen = new Set();
+  const base = window.location.href;
+  const pushItem = (rawUrl, lang = "", label = "") => {
+    try {
+      const full = new URL(rawUrl, base).href;
+      if (!full.startsWith("http://") && !full.startsWith("https://")) return;
+      if (seen.has(full)) return;
+      seen.add(full);
+      tracks.push({ url: full, lang: String(lang || "").trim(), label: String(label || "").trim() });
+    } catch {}
+  };
+  document.querySelectorAll("track[src]").forEach((t) => {
+    const kind = String(t.kind || "").toLowerCase();
+    if (!kind || kind === "subtitles" || kind === "captions") {
+      pushItem(t.getAttribute("src") || t.src, t.srclang || "", t.label || "");
+    }
+  });
+  document.querySelectorAll("[data-subtitle]").forEach((node) => {
+    const raw = (node.getAttribute("data-subtitle") || "").trim();
+    if (raw) {
+      pushItem(raw, node.getAttribute("data-lang") || "", (node.textContent || "").trim().slice(0, 60));
+    }
+  });
+  return tracks;
+}
+
+async function scanTabSubtitles(tabId, pageUrl, pageTitle) {
+  if (!Number.isInteger(tabId) || tabId < 0 || !pageUrl || !pageUrl.startsWith("http")) return;
+  if (!chrome?.scripting?.executeScript) return;
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: extractDomSubtitleTracks,
+    });
+    for (const frameRes of results || []) {
+      for (const tr of frameRes?.result || []) {
+        const classified = classifyResponse(tr.url, []) || {
+          category: "subtitle",
+          type: "Subtitle",
+          lang: tr.lang || "",
+          resolution: tr.lang ? tr.lang.toUpperCase() : "--",
+          size: "--",
+        };
+        await recordTabStream(tabId, {
+          url: tr.url,
+          type: classified.type,
+          category: "subtitle",
+          lang: tr.lang || classified.lang || "",
+          label: tr.label || "",
+          title: tr.label
+            ? `${pageTitle || "Phụ đề"} — ${tr.label}`
+            : (pageTitle || "Phụ đề"),
+          pageUrl,
+          resolution: (tr.lang || classified.lang || "").toUpperCase() || "--",
+          size: classified.size || "--",
+          time: Date.now(),
+        });
+      }
+    }
+  } catch {
+    // Ignore restricted chrome:// or cross-origin blocked frames
+  }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url && changeInfo.status === "loading") {
     const nextKey = pageIdentityKey(changeInfo.url);
@@ -455,6 +572,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (tab?.url) {
     if (!TAB_URLS[tabId]) TAB_URLS[tabId] = pageIdentityKey(tab.url);
     checkPageUrl(tabId, tab.url, tab.title);
+    if (changeInfo.status === "complete") {
+      scanTabSubtitles(tabId, tab.url, tab.title).catch(() => {});
+    }
   }
 });
 
@@ -474,7 +594,12 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
       sendResponse({ media: [] });
       return false;
     }
-    readTabStreams(tabId).then((media) => sendResponse({ media })).catch(() => sendResponse({ media: [] }));
+    chrome.tabs.get(tabId)
+      .then((tab) => (tab?.url ? scanTabSubtitles(tabId, tab.url, tab.title) : null))
+      .catch(() => {})
+      .finally(() => {
+        readTabStreams(tabId).then((media) => sendResponse({ media })).catch(() => sendResponse({ media: [] }));
+      });
     return true;
   }
 
@@ -490,6 +615,11 @@ chrome.runtime.onMessage.addListener((req, sender, sendResponse) => {
 
   if (req?.action === "open_manager") {
     openManagerTab(req.route || "").then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (req?.action === "ensure_daemon") {
+    ensureDaemonRunning().then((res) => sendResponse(res)).catch(() => sendResponse({ ok: false }));
     return true;
   }
 

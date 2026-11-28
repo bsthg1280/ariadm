@@ -18,6 +18,7 @@ def run_cli(args, *, stdin_text=None, timeout=90, env_extra=None):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO_ROOT)
     env.setdefault("ARIADM_CACHE_DIR", tempfile.mkdtemp(prefix="ariadm-test-"))
+    env.setdefault("ARIADM_NO_AUTOSTART", "1")
     if env_extra:
         env.update(env_extra)
     kwargs = dict(
@@ -147,6 +148,18 @@ class CliFixtureTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertTrue(any(c["name"] == "yt-dlp" for c in payload["checks"]))
+
+    def test_cli_triggers_daemon_autostart_on_normal_invocation(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from cli import ariadm
+        with mock.patch.dict(os.environ, {"ARIADM_NO_AUTOSTART": "0"}), \
+                mock.patch("cli.ariadm.daemon_ctl.ensure_daemon_running", return_value={"ok": True, "started": False}) as ensure_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = ariadm.main(["doctor", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(ensure_mock.call_count, 1)
 
 
 def _browser_available() -> bool:

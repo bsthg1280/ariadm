@@ -41,6 +41,15 @@ export function buildEndpointUrl(baseUrl, path) {
   return `${cleanBase}${cleanPath}`;
 }
 
+export function isDefaultDaemonUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || DEFAULT_BASE_URL).trim());
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()) && parsed.port === "8899";
+  } catch {
+    return false;
+  }
+}
+
 export function buildRequestHeaders(token = "", hasBody = false) {
   const headers = {};
   if (hasBody) headers["Content-Type"] = "application/json";
@@ -115,5 +124,6 @@ export function createApiClient({ getConfig, fetchImpl = null, timeoutMs = DEFAU
     play: (payload) => request("POST", "/api/play", payload, { timeout: 18000 }),
     playStop: (payload) => request("POST", "/api/play/stop", payload, { timeout: 5000 }),
     playSessions: () => request("GET", "/api/play/sessions"),
+    downloadSubtitle: (payload) => request("POST", "/api/download_subtitle", payload, { timeout: 15000 }),
   };
 }

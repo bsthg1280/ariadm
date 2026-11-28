@@ -5,7 +5,8 @@ export const MAX_STREAMS_PER_TAB = 50;
 
 const SEGMENT_EXT_RE = /\.(ts|m4s|m4v|aac)$/i;
 const SEGMENT_PATH_RE = /\/(seg|chunk|frag|range)(?:[\/_-]|\d|$)/i;
-const ASSET_EXT_RE = /\.(js|mjs|css|json|html?|xml|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|map|vtt|srt)$/i;
+const ASSET_EXT_RE = /\.(js|mjs|css|json|html?|xml|svg|png|jpe?g|gif|webp|ico|woff2?|ttf|eot|map)$/i;
+const SUBTITLE_EXT_RE = /\.(vtt|srt|ass|ssa|ttml|dfxp)$/i;
 const MANIFEST_EXT_RE = /\.(m3u8|mpd|vl)$/i;
 const DIRECT_FILE_EXT_RE =
   /\.(mp4|mkv|webm|mov|avi|flv|mp3|flac|wav|ogg|m4a|opus|wma|zip|rar|7z|tar|gz|bz2|xz|tgz|zst|iso|img|dmg|bin|cue|deb|rpm|pkg|apk|msi|exe|appimage|pdf|docx?|xlsx?|pptx?|epub|torrent)$/i;
@@ -56,8 +57,41 @@ export function classifyResponse(url, responseHeaders = []) {
     }
   }
 
-  let category = null; // manifest | attachment | direct
+  let category = null; // manifest | subtitle | attachment | direct
   let mediaType = "File";
+  let lang = parsed.searchParams.get("lang") || parsed.searchParams.get("hl") || "";
+
+  const looksLikeSubtitle =
+    SUBTITLE_EXT_RE.test(path) ||
+    path.includes("/api/timedtext") ||
+    path.includes("timedtext") ||
+    contentType.includes("text/vtt") ||
+    contentType.includes("subrip") ||
+    contentType.includes("text/srt") ||
+    contentType.includes("ttml+xml") ||
+    contentType.includes("text/x-ssa");
+
+  if (looksLikeSubtitle) {
+    category = "subtitle";
+    const extMatch = path.match(SUBTITLE_EXT_RE);
+    const fmt = extMatch
+      ? extMatch[1].toUpperCase()
+      : contentType.includes("vtt")
+        ? "VTT"
+        : (contentType.includes("srt") || contentType.includes("subrip"))
+          ? "SRT"
+          : path.includes("timedtext")
+            ? "TT"
+            : "SUB";
+    mediaType = `Subtitle (${fmt})`;
+    return {
+      category,
+      type: mediaType,
+      lang: lang.slice(0, 32),
+      resolution: lang ? lang.toUpperCase() : "--",
+      size: contentLength > 0 ? formatBytes(contentLength) : "--",
+    };
+  }
 
   const isNonStreamAsset =
     ASSET_EXT_RE.test(path) ||
@@ -255,6 +289,9 @@ export function mergeStreamLists(daemonStreams = [], swStreams = []) {
     const normalized = {
       url,
       type: raw.type || raw.kind || "File",
+      category: raw.category || raw.kind || "",
+      lang: raw.lang || "",
+      label: raw.label || "",
       title: raw.title || raw.fn || "Stream",
       pageUrl: raw.pageUrl || raw.ref || "",
       resolution: raw.resolution || "--",
@@ -268,6 +305,9 @@ export function mergeStreamLists(daemonStreams = [], swStreams = []) {
       byUrl.set(url, {
         ...prev,
         ...normalized,
+        lang: normalized.lang || prev.lang || "",
+        label: normalized.label || prev.label || "",
+        category: normalized.category || prev.category || "",
         resolution: normalized.resolution !== "--" ? normalized.resolution : prev.resolution,
         size: normalized.size !== "--" ? normalized.size : prev.size,
         time: Math.max(prev.time, normalized.time),
@@ -277,7 +317,22 @@ export function mergeStreamLists(daemonStreams = [], swStreams = []) {
   return Array.from(byUrl.values()).sort((a, b) => b.time - a.time);
 }
 
+export function isSubtitleStream(entry) {
+  const cat = String(entry?.category || entry?.kind || "").toLowerCase();
+  if (cat === "subtitle") return true;
+  const t = String(entry?.type || "").toLowerCase();
+  if (t.startsWith("subtitle")) return true;
+  const url = String(entry?.url || "").trim();
+  try {
+    const path = new URL(url).pathname.toLowerCase();
+    return SUBTITLE_EXT_RE.test(path) || path.includes("/api/timedtext");
+  } catch {
+    return false;
+  }
+}
+
 export function isPlayableStream(entry) {
+  if (isSubtitleStream(entry)) return false;
   const url = String(entry?.url || "").trim();
   if (!url || !/^https?:\/\//i.test(url)) return false;
   let path = "";
@@ -288,6 +343,6 @@ export function isPlayableStream(entry) {
   }
   if (NON_PLAYABLE_EXT_RE.test(path)) return false;
   const t = String(entry?.type || entry?.kind || "").toLowerCase();
-  if (["archive", "document", "package", "disc", "torrent"].includes(t)) return false;
+  if (["archive", "document", "package", "disc", "torrent", "subtitle"].includes(t)) return false;
   return true;
 }

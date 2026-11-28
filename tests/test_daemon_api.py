@@ -414,6 +414,52 @@ class DaemonApiTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_daemon_ctl_and_native_host_framing(self):
+        import socket
+        import struct
+        from cli import daemon_ctl
+        from daemon import native_host
+
+        # Live server in self.port must be detected healthy
+        self.assertTrue(daemon_ctl.is_daemon_alive(port=self.port))
+
+        # Port occupied by non-AriaDM socket -> ensure_daemon_running detects busy port
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(5)
+        busy_port = sock.getsockname()[1]
+        try:
+            busy_res = daemon_ctl.ensure_daemon_running(port=busy_port)
+            self.assertFalse(busy_res["ok"])
+            self.assertIn("occupied", busy_res.get("error", ""))
+        finally:
+            sock.close()
+
+        # ARIADM_NO_AUTOSTART=1 skips spawning on unused port
+        with mock.patch.dict(os.environ, {"ARIADM_NO_AUTOSTART": "1"}):
+            skip_res = daemon_ctl.ensure_daemon_running(port=busy_port)
+            self.assertFalse(skip_res["ok"])
+            self.assertTrue(skip_res.get("skipped"))
+
+        # Native Messaging host binary framing round-trip over stdin/stdout
+        payload = json.dumps({"action": "ping", "port": self.port}).encode("utf-8")
+        frame_in = struct.pack("<I", len(payload)) + payload
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(srv.REPO_ROOT)
+        proc = subprocess.run(
+            [sys.executable, str(srv.REPO_ROOT / "daemon" / "native_host.py")],
+            input=frame_in,
+            capture_output=True,
+            timeout=5,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="ignore"))
+        self.assertGreater(len(proc.stdout), 4)
+        (resp_len,) = struct.unpack("<I", proc.stdout[:4])
+        resp = json.loads(proc.stdout[4:4 + resp_len].decode("utf-8"))
+        self.assertTrue(resp["ok"])
+        self.assertEqual(resp["port"], self.port)
+
 
 if __name__ == "__main__":
     unittest.main()

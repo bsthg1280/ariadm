@@ -32,6 +32,7 @@ from cli.hls import Variant
 from cli.util import categorize_file, has_direct_ext
 from daemon import play as daemon_play
 from daemon import settings as daemon_settings
+from daemon import subtitles as daemon_subtitles
 
 PORT = 8899  # 1001 is reserved for the IDM plugin.v3 WebSocket bridge
 SERVER_VERSION = "2.1.0"
@@ -580,6 +581,9 @@ class AriaDMHandler(BaseHTTPRequestHandler):
                             "url": s["url"],
                             "type": s.get("type", s.get("kind", "File")),
                             "kind": s["kind"],
+                            "category": s.get("category", s["kind"]),
+                            "lang": s.get("lang", ""),
+                            "label": s.get("label", ""),
                             "title": s.get("title", s.get("fn", "")),
                             "fn": s["fn"],
                             "pageUrl": s.get("pageUrl", s.get("ref", "")),
@@ -725,9 +729,17 @@ class AriaDMHandler(BaseHTTPRequestHandler):
                 return
             ref = (data.get("referer", "") or "").split("#")[0]
             fn = str(data.get("filename", "") or "")[:200]
+            url_path = _url_path(url)
+            req_kind = str(data.get("kind") or "").strip().lower()
             kind = "video"
             stream_type = "Video"
-            if _is_hls_url(url):
+            category = str(data.get("category") or "").strip().lower()
+            if req_kind == "subtitle" or category == "subtitle" or url_path.endswith((".vtt", ".srt", ".ass", ".ssa", ".ttml", ".dfxp")) or "timedtext" in url_path:
+                kind = "subtitle"
+                category = "subtitle"
+                ext_lbl = os.path.splitext(url_path)[1].lstrip(".").upper() or "SUB"
+                stream_type = f"Subtitle ({ext_lbl})"
+            elif _is_hls_url(url):
                 kind = "hls"
                 stream_type = "HLS Stream"
             elif _is_dash_url(url):
@@ -752,8 +764,11 @@ class AriaDMHandler(BaseHTTPRequestHandler):
                         "ref": ref,
                         "pageUrl": ref,
                         "fn": fn,
-                        "title": fn or os.path.basename(_url_path(url)) or "Stream",
+                        "title": fn or os.path.basename(url_path) or "Stream",
                         "kind": kind,
+                        "category": category or kind,
+                        "lang": str(data.get("lang") or "")[:32],
+                        "label": str(data.get("label") or "")[:120],
                         "type": stream_type,
                         "resolution": data.get("resolution") or "--",
                         "size": data.get("size") or "--",
@@ -917,6 +932,32 @@ class AriaDMHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"status": "ok", "stopped": stopped})
             return
 
+        if path == "/api/download_subtitle":
+            url = (data.get("url") or "").strip()
+            cfg = daemon_settings.load_settings()
+            dest_dir = (data.get("dest_dir") or "").strip() or cfg.get("download_dir") or daemon_settings.default_download_dir()
+            ok_dir, real_dir, err_dir = daemon_settings.validate_allowed_path(dest_dir, require_absolute=True)
+            if not ok_dir:
+                self._send_json(403, {"error": err_dir, "code": "PATH_FORBIDDEN"})
+                return
+            try:
+                res = daemon_subtitles.download_subtitle_to_dir(
+                    url,
+                    dest_dir=real_dir,
+                    filename=str(data.get("filename") or ""),
+                    title=str(data.get("title") or ""),
+                    lang=str(data.get("lang") or ""),
+                    referer=str(data.get("referer") or ""),
+                    ua=str(data.get("ua") or ""),
+                    cookies=str(data.get("cookies") or ""),
+                )
+                self._send_json(200, res)
+            except daemon_subtitles.SubtitleError as exc:
+                self._send_json(exc.status, {"error": exc.message, "code": exc.code})
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc), "code": "SUBTITLE_FAILED"})
+            return
+
         self._send_json(404, {"error": "not found"})
 
 
@@ -957,10 +998,11 @@ def create_server(host: str = "127.0.0.1", port: int = PORT) -> ThreadingHTTPSer
 
 
 def main() -> None:
+    port = int(os.environ.get("ARIADM_PORT") or PORT)
     daemon_play.reap_orphan_sessions()
-    server = create_server("127.0.0.1", PORT)
+    server = create_server("127.0.0.1", port)
     install_signal_handlers(server)
-    print(f"🚀 AriaDM Daemon đang lắng nghe tại http://127.0.0.1:{PORT}")
+    print(f"🚀 AriaDM Daemon đang lắng nghe tại http://127.0.0.1:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

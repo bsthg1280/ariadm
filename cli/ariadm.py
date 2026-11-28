@@ -31,7 +31,7 @@ for _path in (REPO_ROOT, CLI_DIR):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from cli import __version__, paths, task_store
+from cli import __version__, daemon_ctl, paths, task_store
 from cli.browser_sniffer import find_browser_executable
 from cli.engine_router import (
     build_plan,
@@ -853,16 +853,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(normalise_argv(argv))
 
-    if args.command is None:
-        parser.print_help()
-        return int(ExitCode.USAGE)
-
     if getattr(args, "json", False) and getattr(args, "ndjson", False):
         parser.error("--json and --ndjson are mutually exclusive")
     if getattr(args, "print_field", None) and (
         getattr(args, "json", False) or getattr(args, "ndjson", False)
     ):
         parser.error("--print cannot be combined with --json/--ndjson")
+
+    if args.command != "serve" and not getattr(args, "dry_run", False):
+        daemon_ctl.ensure_daemon_running()
+
+    if args.command is None:
+        parser.print_help()
+        return int(ExitCode.USAGE)
 
     reporter = Reporter(
         json_mode=getattr(args, "json", False),

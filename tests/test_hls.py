@@ -4,6 +4,7 @@ import unittest
 from cli.hls import (
     Variant,
     parse_master,
+    parse_master_subtitles,
     parse_media_playlist,
     parse_quality,
     select_variant,
@@ -64,6 +65,21 @@ class MasterPlaylistTests(unittest.TestCase):
         text = "#EXTM3U\n#EXTINF:6.0,\na.ts\n"
         _duration, _segments, live = parse_media_playlist(text)
         self.assertTrue(live)
+
+    def test_parses_master_subtitles(self):
+        text = (
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Tiếng Việt",LANGUAGE="vi",DEFAULT=YES,URI="subs/vi.m3u8"\n'
+            '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",DEFAULT=NO,URI="https://cdn.example/en.vtt"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n720.m3u8\n'
+        )
+        subs = parse_master_subtitles(text, "https://cdn.example/hls/master.m3u8")
+        self.assertEqual(len(subs), 2)
+        self.assertEqual(subs[0].url, "https://cdn.example/hls/subs/vi.m3u8")
+        self.assertEqual(subs[0].lang, "vi")
+        self.assertTrue(subs[0].default)
+        self.assertEqual(subs[1].url, "https://cdn.example/en.vtt")
+        self.assertEqual(subs[1].lang, "en")
 
 
 if __name__ == "__main__":

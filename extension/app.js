@@ -1,5 +1,5 @@
 // AriaDM v2.1 Client UI Main Application (MV3 ES Module, zero innerHTML)
-import { createApiClient } from "./lib/api.js";
+import { createApiClient, isDefaultDaemonUrl } from "./lib/api.js";
 import { clearNode, el, svgIcon } from "./lib/dom.js";
 import {
   countTaskBuckets,
@@ -45,6 +45,7 @@ const state = {
   tasks: [],
   daemonStreams: [],
   swStreams: [],
+  selectedSubtitles: {},
   streamScope: "all",
   selectedTaskId: null,
   searchQuery: "",
@@ -196,6 +197,19 @@ async function getCookiesViaSw(url) {
 let pollTimer = null;
 let pollingInFlight = false;
 let systemTickCounter = 0;
+let autoStartAttempted = false;
+
+async function ensureDaemonViaSw() {
+  if (typeof chrome === "undefined" || !chrome?.runtime?.sendMessage) {
+    return { ok: false };
+  }
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "ensure_daemon" }, (resp) => {
+      if (chrome.runtime.lastError) resolve({ ok: false });
+      else resolve(resp && typeof resp === "object" ? resp : { ok: false });
+    });
+  });
+}
 
 function scheduleNextPoll() {
   if (pollTimer) clearTimeout(pollTimer);
@@ -212,58 +226,74 @@ function scheduleNextPoll() {
   }, delay);
 }
 
+async function syncDaemonData() {
+  const health = await api.health();
+  state.health = health;
+  state.apiError = "";
+  state.backoffIndex = 0;
+  autoStartAttempted = false;
+
+  const engines = health.engines || {};
+  const missingEngine = !engines.aria2c || !engines.ytdlp || !engines.ffmpeg;
+  const wasOffline = state.connection !== "online" && state.connection !== "degraded";
+  state.connection = missingEngine ? "degraded" : "online";
+
+  const [tasksRes, sessRes] = await Promise.all([
+    api.tasks(),
+    api.playSessions().catch(() => ({ sessions: [] })),
+  ]);
+
+  const nextTasks = Array.isArray(tasksRes?.tasks) ? tasksRes.tasks : [];
+  for (const t of nextTasks) {
+    const prev = state.prevTaskStatuses.get(t.id);
+    if (prev && isActiveStatus(prev) && !isActiveStatus(t.status)) {
+      if (t.status === "completed") showToast(`Đã tải xong: ${t.title}`, "success");
+      else if (t.status === "error") showToast(`Lỗi tải xuống: ${t.title}`, "error");
+    }
+    state.prevTaskStatuses.set(t.id, t.status);
+  }
+  state.tasks = nextTasks;
+  state.playSessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : [];
+  if (sessRes?.last_log_path) state.lastPlayLog = sessRes.last_log_path;
+
+  // Fetch secondary info on initial connect, every 5 polls, or when on relevant routes
+  systemTickCounter++;
+  if (wasOffline || systemTickCounter % 5 === 1 || state.route === "#/settings" || state.route === "#/about") {
+    const [sysRes, cfgRes, playersRes, streamsRes] = await Promise.all([
+      api.system().catch(() => state.system),
+      api.settings().catch(() => state.daemonSettings),
+      api.players(false).catch(() => ({ players: state.players })),
+      api.streams().catch(() => ({ streams: state.daemonStreams })),
+    ]);
+    state.system = sysRes;
+    state.daemonSettings = cfgRes;
+    state.players = Array.isArray(playersRes?.players) ? playersRes.players : [];
+    state.daemonStreams = Array.isArray(streamsRes?.streams) ? streamsRes.streams : [];
+  } else if (state.route === "#/streams") {
+    const streamsRes = await api.streams().catch(() => ({ streams: state.daemonStreams }));
+    state.daemonStreams = Array.isArray(streamsRes?.streams) ? streamsRes.streams : [];
+  }
+
+  if (state.route === "#/streams") {
+    state.swStreams = await fetchSwStreamsForRecentTab();
+  }
+}
+
 async function pollDaemon({ manual = false } = {}) {
   if (pollingInFlight) return;
   pollingInFlight = true;
   try {
-    const health = await api.health();
-    state.health = health;
-    state.apiError = "";
-    state.backoffIndex = 0;
-
-    const engines = health.engines || {};
-    const missingEngine = !engines.aria2c || !engines.ytdlp || !engines.ffmpeg;
-    const wasOffline = state.connection !== "online" && state.connection !== "degraded";
-    state.connection = missingEngine ? "degraded" : "online";
-
-    const [tasksRes, sessRes] = await Promise.all([
-      api.tasks(),
-      api.playSessions().catch(() => ({ sessions: [] })),
-    ]);
-
-    const nextTasks = Array.isArray(tasksRes?.tasks) ? tasksRes.tasks : [];
-    for (const t of nextTasks) {
-      const prev = state.prevTaskStatuses.get(t.id);
-      if (prev && isActiveStatus(prev) && !isActiveStatus(t.status)) {
-        if (t.status === "completed") showToast(`Đã tải xong: ${t.title}`, "success");
-        else if (t.status === "error") showToast(`Lỗi tải xuống: ${t.title}`, "error");
-      }
-      state.prevTaskStatuses.set(t.id, t.status);
-    }
-    state.tasks = nextTasks;
-    state.playSessions = Array.isArray(sessRes?.sessions) ? sessRes.sessions : [];
-    if (sessRes?.last_log_path) state.lastPlayLog = sessRes.last_log_path;
-
-    // Fetch secondary info on initial connect, every 5 polls, or when on relevant routes
-    systemTickCounter++;
-    if (wasOffline || systemTickCounter % 5 === 1 || state.route === "#/settings" || state.route === "#/about") {
-      const [sysRes, cfgRes, playersRes, streamsRes] = await Promise.all([
-        api.system().catch(() => state.system),
-        api.settings().catch(() => state.daemonSettings),
-        api.players(false).catch(() => ({ players: state.players })),
-        api.streams().catch(() => ({ streams: state.daemonStreams })),
-      ]);
-      state.system = sysRes;
-      state.daemonSettings = cfgRes;
-      state.players = Array.isArray(playersRes?.players) ? playersRes.players : [];
-      state.daemonStreams = Array.isArray(streamsRes?.streams) ? streamsRes.streams : [];
-    } else if (state.route === "#/streams") {
-      const streamsRes = await api.streams().catch(() => ({ streams: state.daemonStreams }));
-      state.daemonStreams = Array.isArray(streamsRes?.streams) ? streamsRes.streams : [];
-    }
-
-    if (state.route === "#/streams") {
-      state.swStreams = await fetchSwStreamsForRecentTab();
+    try {
+      await syncDaemonData();
+    } catch (firstErr) {
+      const canAutoStart = isDefaultDaemonUrl(state.prefs.baseUrl)
+        && (firstErr?.code === "OFFLINE" || firstErr?.status === 0)
+        && (!autoStartAttempted || manual);
+      if (!canAutoStart) throw firstErr;
+      autoStartAttempted = true;
+      const boot = await ensureDaemonViaSw();
+      if (!boot?.ok) throw firstErr;
+      await syncDaemonData();
     }
   } catch (err) {
     if (err?.status === 401 || err?.code === "UNAUTHORIZED") {
@@ -453,6 +483,24 @@ async function handleOpenPath(path, reveal = false) {
   }
 }
 
+async function handleDownloadSubtitle(sub) {
+  if (!sub?.url) return;
+  try {
+    const cookies = await getCookiesViaSw(sub.url);
+    const res = await api.downloadSubtitle({
+      url: sub.url,
+      title: sub.title || sub.label || "subtitle",
+      lang: sub.lang || "",
+      referer: sub.pageUrl || "",
+      cookies,
+      ua: navigator.userAgent,
+    });
+    showToast(`Đã lưu phụ đề .srt: ${res?.file_path || ""}`, "success", 4500);
+  } catch (err) {
+    showToast(err?.message || "Không thể tải phụ đề .srt", "error", 5000);
+  }
+}
+
 async function handlePlay(payload) {
   try {
     const cookies = payload.url ? await getCookiesViaSw(payload.url) : "";
@@ -461,12 +509,16 @@ async function handlePlay(payload) {
       cookies,
       ua: navigator.userAgent,
     });
-    if (res.warnings?.includes("COOKIE_UNSUPPORTED")) {
+    if (res.warnings?.includes("SUBTITLE_FETCH_FAILED")) {
+      showToast(`Đang phát bằng ${res.player} (không tải được phụ đề đi kèm)`, "warning", 4500);
+    } else if (res.warnings?.includes("COOKIE_UNSUPPORTED")) {
       showToast("Đang phát bằng VLC (lưu ý: VLC không hỗ trợ truyền cookie)", "warning", 5000);
     } else if (res.warnings?.includes("DASH_BEST_EFFORT")) {
       showToast("Đang phát DASH bằng VLC (best-effort)", "warning");
     } else if (res.warnings?.includes("PLAYER_FALLBACK")) {
       showToast(`Đã tự chuyển sang ${res.player} do trình phát chọn không khả dụng`, "warning");
+    } else if (res.subtitle_file) {
+      showToast(`Đang phát bằng ${res.player} (đã kèm phụ đề .srt)`, "success");
     } else {
       showToast(`Đang phát bằng ${res.player}`, "success");
     }
@@ -993,6 +1045,10 @@ function renderCurrentRoute() {
         } catch (err) {
           showToast(err?.message || "Không thể tải stream", "error");
         }
+      },
+      onDownloadSubtitle: handleDownloadSubtitle,
+      onSelectSubtitle: (streamUrl, subUrl) => {
+        state.selectedSubtitles[streamUrl] = subUrl;
       },
       onCopy: copyText,
       onClearStreams: () => {

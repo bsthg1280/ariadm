@@ -2,7 +2,7 @@
 import { validateLoopbackBaseUrl } from "../lib/api.js";
 import { el, svgIcon } from "../lib/dom.js";
 import { buildCliCommand, formatTimeShort } from "../lib/format.js";
-import { isPlayableStream, mergeStreamLists } from "../lib/streams.js";
+import { isPlayableStream, isSubtitleStream, mergeStreamLists } from "../lib/streams.js";
 import { createPlayControl, renderPlayerStatusPanel } from "./play.js";
 
 const CATEGORY_LABELS = [
@@ -18,6 +18,8 @@ const CATEGORY_LABELS = [
 export function renderStreamsView({
   state,
   onDownloadStream,
+  onDownloadSubtitle,
+  onSelectSubtitle,
   onCopy,
   onClearStreams,
   onToggleScope,
@@ -30,13 +32,16 @@ export function renderStreamsView({
   const merged = scope === "tab"
     ? mergeStreamLists([], state.swStreams)
     : mergeStreamLists(state.daemonStreams, state.swStreams);
+  const subItems = merged.filter((item) => isSubtitleStream(item));
+  const mediaItems = merged.filter((item) => !isSubtitleStream(item));
   const online = state.connection === "online" || state.connection === "degraded";
   const defaultDir = state.daemonSettings?.download_dir || "";
+  const selectedSubs = state.selectedSubtitles || {};
 
   const root = el("div", { className: "panel" });
   root.appendChild(el("div", { className: "toolbar" },
     el("div", { className: "toolbar-left" },
-      el("h2", { text: `Grabber — Media bắt được (${merged.length})` }),
+      el("h2", { text: `Grabber — Media bắt được (${mediaItems.length})` }),
       el("button", {
         className: scope === "all" ? "btn btn-primary btn-sm" : "btn btn-sm",
         type: "button",
@@ -68,9 +73,36 @@ export function renderStreamsView({
   }
 
   const grid = el("div", { className: "card-grid" });
-  for (const s of merged) {
+  for (const s of mediaItems) {
     const playable = isPlayableStream(s);
     const cli = buildCliCommand({ url: s.url, referer: s.pageUrl, filename: s.title }, defaultDir);
+    const matchingSubs = s.pageUrl
+      ? subItems.filter((sub) => !sub.pageUrl || sub.pageUrl === s.pageUrl)
+      : subItems;
+    const hasCustomChoice = Object.prototype.hasOwnProperty.call(selectedSubs, s.url);
+    const defaultSubUrl = matchingSubs.length > 0 ? matchingSubs[0].url : "";
+    let chosenSubUrl = hasCustomChoice ? selectedSubs[s.url] : defaultSubUrl;
+    if (chosenSubUrl && !matchingSubs.some((sub) => sub.url === chosenSubUrl)) {
+      chosenSubUrl = defaultSubUrl;
+    }
+
+    let subSelect = null;
+    if (playable && matchingSubs.length > 0) {
+      subSelect = el("select", {
+        className: "btn btn-sm",
+        style: "max-width: 240px;",
+        title: "Chọn phụ đề tải sẵn (.srt) khi phát",
+        onChange: () => {
+          if (onSelectSubtitle) onSelectSubtitle(s.url, subSelect.value);
+        },
+      },
+      el("option", { value: "", selected: chosenSubUrl === "", text: "Không kèm phụ đề" }),
+      ...matchingSubs.map((sub, idx) => {
+        const tag = [sub.lang?.toUpperCase(), sub.label || sub.type].filter(Boolean).join(" · ") || `Sub #${idx + 1}`;
+        return el("option", { value: sub.url, selected: chosenSubUrl === sub.url, text: `Sub: ${tag}` });
+      }));
+    }
+
     const card = el("div", { className: "card" },
       el("div", { className: "card-title", text: s.title || "Stream" }),
       el("div", { className: "tag-row" },
@@ -81,6 +113,7 @@ export function renderStreamsView({
       ),
       s.pageUrl ? el("div", { className: "field-hint mono", text: `Nguồn: ${s.pageUrl}` }) : null,
       el("div", { className: "url-box", text: s.url }),
+      subSelect ? el("div", { className: "toolbar-left", style: "margin-bottom:6px;" }, subSelect) : null,
       el("div", { className: "toolbar-left" },
         createPlayControl({
           target: s.url,
@@ -89,6 +122,7 @@ export function renderStreamsView({
           referer: s.pageUrl || "",
           playable,
           label: "Phát",
+          getSubtitleUrl: () => (subSelect ? subSelect.value : ""),
           state,
           onPlay,
           onStop: onStopPlay,
@@ -120,6 +154,40 @@ export function renderStreamsView({
     grid.appendChild(card);
   }
   root.appendChild(grid);
+
+  if (subItems.length > 0) {
+    root.appendChild(el("h3", { style: "margin-top:16px;", text: `Phụ đề bắt được (${subItems.length})` }));
+    const subGrid = el("div", { className: "card-grid" });
+    for (const sub of subItems) {
+      subGrid.appendChild(el("div", { className: "card" },
+        el("div", { className: "card-title", text: sub.label || sub.title || "Phụ đề" }),
+        el("div", { className: "tag-row" },
+          el("span", { className: "tag", text: sub.type || "Subtitle" }),
+          sub.lang ? el("span", { className: "tag", text: sub.lang.toUpperCase() }) : null,
+          el("span", { className: "tag", text: sub.size || "--" }),
+          el("span", { className: "tag", text: formatTimeShort(sub.time) })
+        ),
+        sub.pageUrl ? el("div", { className: "field-hint mono", text: `Nguồn: ${sub.pageUrl}` }) : null,
+        el("div", { className: "url-box", text: sub.url }),
+        el("div", { className: "toolbar-left" },
+          el("button", {
+            className: "btn btn-primary btn-sm",
+            type: "button",
+            disabled: !online,
+            title: online ? "Tải & chuyển đổi sẵn sang file .srt về máy" : "Daemon offline",
+            onClick: () => onDownloadSubtitle && onDownloadSubtitle(sub),
+          }, svgIcon("download", 13), "Tải .SRT"),
+          el("button", {
+            className: "btn btn-sm",
+            type: "button",
+            onClick: () => onCopy(sub.url, "Đã sao chép URL phụ đề"),
+          }, svgIcon("copy", 13), "Copy URL")
+        )
+      ));
+    }
+    root.appendChild(subGrid);
+  }
+
   return root;
 }
 

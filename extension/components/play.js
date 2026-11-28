@@ -61,6 +61,7 @@ export function createPlayControl({
   kind = undefined,
   playable = true,
   label = "Phát",
+  getSubtitleUrl = null,
   state,
   onPlay,
   onStop,
@@ -159,12 +160,14 @@ export function createPlayControl({
     const origText = mainBtn.lastChild.textContent;
     mainBtn.lastChild.textContent = "Đang mở...";
     try {
+      const subUrl = typeof getSubtitleUrl === "function" ? (getSubtitleUrl() || "") : (getSubtitleUrl || "");
       await onPlay({
         ...(isLocal ? { file_path: target } : { url: target }),
         referer: isLocal ? "" : referer,
         title,
         kind,
         player: chosenPlayer,
+        ...(subUrl && !isLocal ? { subtitle_url: subUrl } : {}),
       });
     } finally {
       mainBtn.disabled = false;
@@ -276,6 +279,7 @@ export function renderPlaySessionsView({ state, onStop, onStopAll, onRefresh }) 
         ...(s.warnings || []).map((w) => el("span", { className: "tag", text: w }))
       ),
       el("div", { className: "url-box", text: target }),
+      s.subtitle_file ? el("div", { className: "field-hint mono", text: `Phụ đề (.srt): ${s.subtitle_file}` }) : null,
       el("div", { className: "toolbar-right" },
         el("button", {
           className: "btn btn-danger btn-sm",

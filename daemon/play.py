@@ -17,8 +17,10 @@ from urllib.parse import urlparse
 
 from cli import paths
 from cli.engine_router import clean_header_value, find_ytdlp, sanitize_user_agent
+from cli.hls import probe_playlist
 from cli.util import has_direct_ext
 from daemon import settings as daemon_settings
+from daemon import subtitles as daemon_subtitles
 
 _PLAYER_CACHE_TTL = 60.0
 _MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -223,6 +225,7 @@ def build_player_argv(
     start: float | None = None,
     audio_only: bool = False,
     header_file: str | None = None,
+    subtitle_path: str | None = None,
 ) -> list[str]:
     """Build safe argv list (no shell, no cookies in argv)."""
     clean_title = _clean_title(title)
@@ -242,6 +245,8 @@ def build_player_argv(
             argv.extend(["--ytdl=yes", "--ytdl-format=bestvideo+bestaudio/best"])
         if not is_local and header_file:
             argv.append(f"--include={header_file}")
+        if subtitle_path:
+            argv.append(f"--sub-file={subtitle_path}")
         argv.append("--")
         argv.append(target)
         return argv
@@ -260,6 +265,8 @@ def build_player_argv(
             argv.extend(["--mpv-ytdl=yes", "--mpv-ytdl-format=bestvideo+bestaudio/best"])
         if not is_local and header_file:
             argv.append(f"--mpv-include={header_file}")
+        if subtitle_path:
+            argv.append(f"--mpv-sub-file={subtitle_path}")
         argv.append("--")
         argv.append(target)
         return argv
@@ -275,6 +282,8 @@ def build_player_argv(
         argv.append(f"--start-time={int(start)}")
     if audio_only:
         argv.append("--no-video")
+    if subtitle_path:
+        argv.append(f"--sub-file={subtitle_path}")
     if not is_local:
         if ua:
             argv.append(f"--http-user-agent={ua}")
@@ -496,6 +505,8 @@ def _public_session(s: dict[str, Any]) -> dict[str, Any]:
         out["url"] = s["url"]
     if s.get("file_path"):
         out["file_path"] = s["file_path"]
+    if s.get("subtitle_file"):
+        out["subtitle_file"] = s["subtitle_file"]
     return out
 
 
@@ -668,6 +679,43 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
     if player_id in ("mpv", "celluloid") and not is_local and (referer or ua or cookies):
         header_file = _write_mpv_header_file(session_id, referer, ua, cookies)
 
+    subtitle_file: str | None = None
+    raw_sub_path = payload.get("subtitle_path")
+    raw_sub_url = payload.get("subtitle_url")
+    if isinstance(raw_sub_path, str) and raw_sub_path.strip():
+        sub_fp = raw_sub_path.strip()
+        if not daemon_settings.has_dotdot_segment(sub_fp) and os.path.isabs(os.path.expanduser(sub_fp)):
+            ok_sub, real_sub, _ = daemon_settings.validate_allowed_path(sub_fp, require_absolute=True)
+            cache_root = os.path.realpath(str(daemon_subtitles.subtitles_cache_dir()))
+            in_cache = os.path.commonpath([cache_root, os.path.realpath(os.path.expanduser(sub_fp))]) == cache_root
+            if (ok_sub or in_cache) and os.path.isfile(real_sub):
+                subtitle_file = real_sub
+            else:
+                warnings.append("SUBTITLE_NOT_FOUND")
+        else:
+            warnings.append("SUBTITLE_INVALID")
+    elif isinstance(raw_sub_url, str) and raw_sub_url.strip():
+        try:
+            subtitle_file = daemon_subtitles.prepare_play_subtitle(
+                raw_sub_url.strip(), referer=referer, ua=ua, cookies=cookies
+            )
+        except Exception:
+            warnings.append("SUBTITLE_FETCH_FAILED")
+    elif not is_local and kind == "hls" and bool(payload.get("auto_subtitle", False)):
+        try:
+            pl_headers = {k: v for k, v in (("Referer", referer), ("User-Agent", ua), ("Cookie", cookies)) if v}
+            info = probe_playlist(clean_url, headers=pl_headers, timeout=2.0)
+            if info.subtitles:
+                preferred = next(
+                    (s for s in info.subtitles if (s.lang or "").lower().startswith("vi") or s.default),
+                    info.subtitles[0],
+                )
+                subtitle_file = daemon_subtitles.prepare_play_subtitle(
+                    preferred.url, referer=referer, ua=ua, cookies=cookies
+                )
+        except Exception:
+            pass
+
     argv = build_player_argv(
         player_id=player_id,
         player_path=player_path,
@@ -681,6 +729,7 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         start=start_val,
         audio_only=audio_only,
         header_file=header_file,
+        subtitle_path=subtitle_file,
     )
 
     play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
@@ -725,6 +774,7 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         "warnings": warnings,
         "proc": proc,
         "header_file": header_file,
+        "subtitle_file": subtitle_file or "",
         "log_path": log_path,
     }
 
@@ -739,7 +789,7 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
 
     threading.Thread(target=_watch_session, args=(session_id, proc), daemon=True).start()
 
-    return {
+    result = {
         "status": "ok",
         "session_id": session_id,
         "player": player_id,
@@ -747,6 +797,9 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         "deduplicated": False,
         "warnings": warnings,
     }
+    if subtitle_file:
+        result["subtitle_file"] = subtitle_file
+    return result
 
 
 def stop_sessions(*, session_id: str | None = None, stop_all: bool = False) -> int:

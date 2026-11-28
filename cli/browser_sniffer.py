@@ -40,6 +40,7 @@ class SniffResult:
     user_agent: str = ""
     cookies: str = ""
     variants: list[Variant] = field(default_factory=list)
+    subtitles: list[dict[str, Any]] = field(default_factory=list)
     engine: str = "browser"
     challenge: str | None = None
     session_used: bool = False
@@ -53,6 +54,7 @@ class SniffResult:
             "user_agent": self.user_agent,
             "cookies": self.cookies,
             "variants": [v.to_dict() for v in self.variants],
+            "subtitles": list(self.subtitles),
             "engine": self.engine,
             "challenge": self.challenge,
             "session_used": self.session_used,
@@ -79,6 +81,10 @@ class SniffResult:
                     duration=raw.get("duration"),
                 )
             )
+        subtitles = [
+            dict(s) for s in (data.get("subtitles") or [])
+            if isinstance(s, dict) and s.get("url")
+        ]
         return cls(
             page_url=data.get("page_url", ""),
             final_url=data.get("final_url", ""),
@@ -87,6 +93,7 @@ class SniffResult:
             user_agent=data.get("user_agent", ""),
             cookies=data.get("cookies", ""),
             variants=variants,
+            subtitles=subtitles,
             engine=data.get("engine", "browser"),
             challenge=data.get("challenge"),
             session_used=bool(data.get("session_used")),
@@ -162,18 +169,37 @@ def _normalise_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return {str(k).lower(): v for k, v in headers.items()}
 
 
+SUBTITLE_EXTENSIONS = (".vtt", ".srt", ".ass", ".ssa", ".ttml", ".dfxp")
+
+
+def _looks_like_subtitle(url: str, content_type: str) -> str | None:
+    parsed = urlparse(url)
+    path = parsed.path.lower()
+    if path.endswith(SUBTITLE_EXTENSIONS):
+        return os.path.splitext(path)[1].lstrip(".")
+    if "/api/timedtext" in path or "timedtext" in path:
+        return "timedtext"
+    if any(tok in content_type for tok in ("text/vtt", "subrip", "text/srt", "ttml+xml", "text/x-ssa")):
+        if "vtt" in content_type:
+            return "vtt"
+        if "subrip" in content_type or "srt" in content_type:
+            return "srt"
+        return "sub"
+    return None
+
+
 def _looks_like_playlist(url: str, content_type: str) -> str | None:
     parsed = urlparse(url)
     path = parsed.path.lower()
     query = (parsed.query or "").lower()
     if path.endswith(SKIP_EXTENSIONS):
         return None
+    if path.endswith(".mpd") or ".mpd" in path or ".mpd" in query or "dash+xml" in content_type:
+        return "dash"
     if path.endswith((".m3u8", ".vl")) or ".m3u8" in path or ".m3u8" in query or "mpegurl" in content_type:
         return "hls"
     if "/manifest" in path and "json" not in content_type and "javascript" not in content_type and "html" not in content_type:
         return "hls"
-    if path.endswith(".mpd") or ".mpd" in path or ".mpd" in query or "dash+xml" in content_type:
-        return "dash"
     if path.endswith(FILE_EXTENSIONS):
         return "file"
     if content_type.startswith("video/") and "mp2t" not in content_type:
@@ -253,6 +279,7 @@ class BrowserSniffer:
         self._block_media = False
         self._challenge: str | None = None
         self._candidates: dict[str, dict[str, Any]] = {}
+        self._subtitles: dict[str, dict[str, Any]] = {}
         self._request_headers: dict[str, dict[str, str]] = {}
         self._final_url = ""
         self._session_used = False
@@ -453,6 +480,7 @@ class BrowserSniffer:
         timeout = float(timeout or self.timeout)
         self._candidates.clear()
         self._request_headers.clear()
+        self._subtitles = {}
         self._challenge = None
         self._block_media = False
         self._final_url = url
@@ -470,6 +498,7 @@ class BrowserSniffer:
                 except Exception as exc:
                     self._log(f"click failed: {exc}")
             self._wait_for_media(page, timeout)
+            self._collect_dom_subtitles(page)
             try:
                 title = page.title()
             except Exception:
@@ -489,6 +518,7 @@ class BrowserSniffer:
                 user_agent=user_agent,
                 cookies=cookies,
                 variants=variants,
+                subtitles=list(self._subtitles.values()),
                 engine="browser",
                 challenge=self._challenge,
                 session_used=self._session_used,
@@ -552,7 +582,12 @@ class BrowserSniffer:
         if status in (403, 503):
             if "cloudflare" in headers.get("server", "") or "cf-mitigated" in headers:
                 self._challenge = "cloudflare"
-        kind = _looks_like_playlist(url, headers.get("content-type", ""))
+        ct = headers.get("content-type", "")
+        sub_fmt = _looks_like_subtitle(url, ct)
+        if sub_fmt:
+            self._remember_subtitle(url, fmt=sub_fmt, source="network")
+            return
+        kind = _looks_like_playlist(url, ct)
         if not kind:
             return
         self._remember(url, kind, headers, None)
@@ -564,13 +599,80 @@ class BrowserSniffer:
             resource_type = request.resource_type
         except Exception:
             return
-        kind = _looks_like_playlist(url, headers.get("content-type", ""))
+        ct = headers.get("content-type", "")
+        sub_fmt = _looks_like_subtitle(url, ct)
+        if sub_fmt:
+            self._remember_subtitle(url, fmt=sub_fmt, source="network")
+            return
+        kind = _looks_like_playlist(url, ct)
         if not kind:
             if resource_type == "media":
                 kind = "file"
             else:
                 return
         self._remember(url, kind, headers, headers)
+
+    def _remember_subtitle(
+        self,
+        url: str,
+        *,
+        fmt: str = "",
+        lang: str = "",
+        label: str = "",
+        source: str = "network",
+    ) -> None:
+        if not url or not url.startswith(("http://", "https://")):
+            return
+        prev = self._subtitles.get(url)
+        if prev is None:
+            self._subtitles[url] = {
+                "url": url,
+                "format": fmt or os.path.splitext(urlparse(url).path.lower())[1].lstrip(".") or "sub",
+                "lang": lang,
+                "label": label,
+                "source": source,
+            }
+        else:
+            if lang and not prev.get("lang"):
+                prev["lang"] = lang
+            if label and not prev.get("label"):
+                prev["label"] = label
+
+    def _collect_dom_subtitles(self, page) -> None:
+        try:
+            frames = page.frames
+        except Exception:
+            return
+        for frame in frames:
+            try:
+                items = frame.evaluate("""() => {
+                    const out = [];
+                    for (const t of document.querySelectorAll('track[src]')) {
+                        const kind = (t.kind || '').toLowerCase();
+                        if (!kind || kind === 'subtitles' || kind === 'captions') {
+                            out.push({ url: t.src, lang: t.srclang || '', label: t.label || '' });
+                        }
+                    }
+                    for (const el of document.querySelectorAll('[data-subtitle]')) {
+                        const raw = (el.getAttribute('data-subtitle') || '').trim();
+                        if (raw) {
+                            out.push({ url: raw, lang: el.getAttribute('data-lang') || '', label: el.textContent ? el.textContent.trim().slice(0, 60) : '' });
+                        }
+                    }
+                    return out;
+                }""")
+                base = frame.url or self._final_url
+                for it in items or []:
+                    u = urljoin(base, str(it.get("url") or "").strip())
+                    if u.startswith(("http://", "https://")):
+                        self._remember_subtitle(
+                            u,
+                            lang=str(it.get("lang") or ""),
+                            label=str(it.get("label") or ""),
+                            source="dom",
+                        )
+            except Exception:
+                continue
 
     def _on_frame_navigated(self, frame) -> None:
         try:
@@ -610,6 +712,15 @@ class BrowserSniffer:
                     info = probe_playlist(url, headers=headers, timeout=min(10.0, self.timeout))
                 except Exception as exc:
                     self._log(f"playlist probe failed: {exc}")
+                if info and info.subtitles:
+                    for sub in info.subtitles:
+                        self._remember_subtitle(
+                            sub.url,
+                            fmt="m3u8" if ".m3u8" in sub.url.lower() else "",
+                            lang=sub.lang or "",
+                            label=sub.name or "",
+                            source="hls",
+                        )
                 if info and info.kind == "master" and info.variants:
                     variants.extend(info.variants)
                     self._block_media = True

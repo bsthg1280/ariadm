@@ -34,7 +34,8 @@
     "contextMenus",
     "downloads",
     "scripting",
-    "cookies"
+    "cookies",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"

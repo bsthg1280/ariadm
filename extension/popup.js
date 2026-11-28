@@ -1,9 +1,9 @@
 // AriaDM Mini Popup (FR-09, FR-25, MV3 ES Module, zero innerHTML)
-import { createApiClient } from "./lib/api.js";
+import { createApiClient, isDefaultDaemonUrl } from "./lib/api.js";
 import { clearNode, el } from "./lib/dom.js";
 import { buildCliCommand } from "./lib/format.js";
 import { loadPrefs } from "./lib/prefs.js";
-import { isPlayableStream } from "./lib/streams.js";
+import { isPlayableStream, isSubtitleStream } from "./lib/streams.js";
 
 function openManager(route = "") {
   chrome.runtime.sendMessage({ action: "open_manager", route }, () => {
@@ -29,6 +29,15 @@ function getTabMedia(tabId) {
   });
 }
 
+function ensureDaemonViaSw() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ action: "ensure_daemon" }, (resp) => {
+      if (chrome.runtime.lastError) resolve({ ok: false });
+      else resolve(resp && typeof resp === "object" ? resp : { ok: false });
+    });
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const container = document.getElementById("media-list");
   const countBadge = document.getElementById("count-badge");
@@ -45,7 +54,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   let online = false;
   let hasPlayer = false;
   let defaultDir = "";
-  try {
+  const fetchHealthAndSettings = async () => {
     const [health, cfg] = await Promise.all([
       api.health(),
       api.settings().catch(() => null),
@@ -58,6 +67,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     daemonDot.className = degraded ? "status-dot degraded" : "status-dot online";
     daemonDot.title = degraded ? `Daemon thiếu engine (v${health.version})` : `Daemon OK (v${health.version})`;
     offlineBar.hidden = true;
+  };
+  try {
+    try {
+      await fetchHealthAndSettings();
+    } catch (err) {
+      if (!isDefaultDaemonUrl(prefs.baseUrl)) throw err;
+      const boot = await ensureDaemonViaSw();
+      if (!boot?.ok) throw err;
+      await fetchHealthAndSettings();
+    }
   } catch {
     online = false;
     daemonDot.className = "status-dot offline";
@@ -82,16 +101,76 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
+  const subItems = list.filter((s) => isSubtitleStream(s));
+  const latestSubUrl = subItems.length > 0 ? subItems[subItems.length - 1].url : "";
+
   for (const item of list.slice(-10).reverse()) {
-    const title = item.title || "Tập tin";
+    const isSub = isSubtitleStream(item);
+    const title = item.title || (isSub ? "Phụ đề" : "Tập tin");
     const playable = isPlayableStream(item);
     const cli = buildCliCommand({ url: item.url, referer: item.pageUrl || tab?.url || "", filename: title }, defaultDir);
+
+    if (isSub) {
+      const btnSubSrt = el("button", {
+        className: "btn-primary btn-grow",
+        type: "button",
+        disabled: !online,
+        title: online ? "Tải & chuyển đổi thành file .srt về máy" : "Daemon offline",
+      }, "Tải .SRT");
+      btnSubSrt.addEventListener("click", async () => {
+        btnSubSrt.disabled = true;
+        btnSubSrt.textContent = "Đang tải...";
+        try {
+          const cookies = await getCookies(item.url);
+          await api.downloadSubtitle({
+            url: item.url,
+            title,
+            lang: item.lang || "",
+            referer: item.pageUrl || tab?.url || "",
+            cookies,
+            ua: navigator.userAgent,
+          });
+          btnSubSrt.textContent = "Đã lưu .SRT";
+        } catch {
+          btnSubSrt.textContent = "Lỗi tải sub";
+        } finally {
+          setTimeout(() => {
+            btnSubSrt.textContent = "Tải .SRT";
+            btnSubSrt.disabled = !online;
+          }, 2500);
+        }
+      });
+
+      const btnSubCopy = el("button", { type: "button", title: "Copy URL phụ đề" }, "URL");
+      btnSubCopy.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(item.url).catch(() => {});
+        btnSubCopy.textContent = "✓";
+        setTimeout(() => { btnSubCopy.textContent = "URL"; }, 1500);
+      });
+
+      container.appendChild(el("div", { className: "media-card" },
+        el("div", { className: "media-title", text: title }),
+        el("div", { className: "media-meta" },
+          el("span", { className: "tag", text: item.type || "Subtitle" }),
+          item.lang ? el("span", { className: "tag", text: item.lang.toUpperCase() }) : null,
+          item.size && item.size !== "--" ? el("span", { className: "tag", text: item.size }) : null
+        ),
+        el("div", { className: "media-actions" }, btnSubSrt, btnSubCopy)
+      ));
+      continue;
+    }
 
     const btnPlay = el("button", {
       className: "btn-play",
       type: "button",
       disabled: !online || !hasPlayer || !playable,
-      title: !online ? "Daemon offline" : !hasPlayer ? "Chưa cài mpv / Celluloid / VLC" : !playable ? "Không phát được loại file này" : "Phát ngay",
+      title: !online
+        ? "Daemon offline"
+        : !hasPlayer
+          ? "Chưa cài mpv / Celluloid / VLC"
+          : !playable
+            ? "Không phát được loại file này"
+            : (latestSubUrl ? "Phát ngay (tự kèm phụ đề .srt)" : "Phát ngay"),
     }, "▶");
 
     btnPlay.addEventListener("click", async () => {
@@ -105,6 +184,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           title,
           cookies,
           ua: navigator.userAgent,
+          ...(latestSubUrl ? { subtitle_url: latestSubUrl } : {}),
         });
         btnPlay.textContent = "✓";
       } catch {

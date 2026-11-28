@@ -369,6 +369,111 @@ class DaemonPlayTests(unittest.TestCase):
                     p.kill()
                     p.wait()
 
+    def test_subtitle_vtt_to_srt_preload_play_and_download_endpoint(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from daemon import subtitles as daemon_subtitles
+
+        vtt_payload = (
+            "WEBVTT\n\n"
+            "NOTE comment block\n\n"
+            "00:01.200 --> 00:03.500 align:start\n"
+            "<c.cyan>Xin chào</c>\n\n"
+            "00:05.000 --> 00:07.250\n"
+            "Thế giới\n"
+        ).encode("utf-8")
+        sub_m3u8 = b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10.0,\n/sub/seg1.vtt\n#EXT-X-ENDLIST\n"
+
+        class SubHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/sub/vi.vtt":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/vtt; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(vtt_payload)
+                elif self.path == "/sub/sub.m3u8":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.end_headers()
+                    self.wfile.write(sub_m3u8)
+                elif self.path == "/sub/seg1.vtt":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/vtt")
+                    self.end_headers()
+                    self.wfile.write(vtt_payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv_sub = HTTPServer(("127.0.0.1", 0), SubHandler)
+        t_sub = threading.Thread(target=srv_sub.serve_forever, daemon=True)
+        t_sub.start()
+        base_sub = f"http://127.0.0.1:{srv_sub.server_port}"
+
+        spawned_argvs = []
+        players = [
+            {"id": "mpv", "path": "/usr/bin/mpv", "version": "0.38.0", "capabilities": ["hls", "dash", "page", "cookies", "audio_only"]},
+            {"id": "celluloid", "path": "/usr/bin/celluloid", "version": "0.30", "capabilities": ["hls", "dash", "page", "cookies", "audio_only"]},
+            {"id": "vlc", "path": "/usr/bin/vlc", "version": "3.0.21", "capabilities": ["hls", "dash", "page", "audio_only"]},
+        ]
+
+        try:
+            with mock.patch("daemon.play.detect_players", return_value=players), \
+                    mock.patch("daemon.play.subprocess.Popen", side_effect=lambda argv, **kw: (spawned_argvs.append(argv), FakePlayerProc())[1]), \
+                    mock.patch("daemon.play.os.killpg", side_effect=lambda pgid, sig: None):
+                # 1. Play with mpv + subtitle_url (VTT -> SRT pre-downloaded)
+                c1, r1 = self._req("POST", "/api/play", {
+                    "url": "https://cdn.example.com/v1.mp4",
+                    "subtitle_url": f"{base_sub}/sub/vi.vtt",
+                    "player": "mpv",
+                })
+                self.assertEqual(c1, 200)
+                sub_file = r1.get("subtitle_file", "")
+                self.assertTrue(sub_file.endswith(".srt") and os.path.isfile(sub_file))
+                srt_text = open(sub_file, encoding="utf-8").read()
+                self.assertIn("00:00:01,200 --> 00:00:03,500", srt_text)
+                self.assertIn("Xin chào", srt_text)
+                self.assertNotIn("<c.cyan>", srt_text)
+                self.assertIn(f"--sub-file={sub_file}", spawned_argvs[-1])
+
+                # 2. Play with celluloid -> --mpv-sub-file=
+                c2, r2 = self._req("POST", "/api/play", {
+                    "url": "https://cdn.example.com/v2.mp4",
+                    "subtitle_url": f"{base_sub}/sub/vi.vtt",
+                    "player": "celluloid",
+                })
+                self.assertEqual(c2, 200)
+                self.assertIn(f"--mpv-sub-file={r2['subtitle_file']}", spawned_argvs[-1])
+
+                # 3. Play with broken subtitle URL -> still plays with SUBTITLE_FETCH_FAILED warning
+                c3, r3 = self._req("POST", "/api/play", {
+                    "url": "https://cdn.example.com/v3.mp4",
+                    "subtitle_url": f"{base_sub}/sub/missing.vtt",
+                    "player": "vlc",
+                })
+                self.assertEqual(c3, 200)
+                self.assertIn("SUBTITLE_FETCH_FAILED", r3["warnings"])
+
+            # 4. Pre-download subtitle directly to user Download directory (including HLS subtitle playlist)
+            code_dl, dl_res = self._req("POST", "/api/download_subtitle", {
+                "url": f"{base_sub}/sub/sub.m3u8",
+                "title": "Harry Potter",
+                "lang": "vi",
+            })
+            self.assertEqual(code_dl, 200)
+            self.assertEqual(dl_res["format"], "srt")
+            self.assertTrue(dl_res["file_path"].endswith("Harry Potter.vi.srt"))
+            self.assertTrue(os.path.isfile(dl_res["file_path"]))
+            self.assertIn("1\n00:00:01,200 --> 00:00:03,500\nXin chào", open(dl_res["file_path"], encoding="utf-8").read())
+
+            # Quick unit check for pure VTT converter
+            self.assertIn("2\n00:00:05,000 --> 00:00:07,250\nThế giới", daemon_subtitles.vtt_to_srt(vtt_payload.decode("utf-8")))
+        finally:
+            srv_sub.shutdown()
+            srv_sub.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

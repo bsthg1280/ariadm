@@ -13,10 +13,41 @@ chmod +x "$SCRIPT_DIR/cli/sniffer_engine.py"
 chmod +x "$SCRIPT_DIR/cli/browser_sniffer.py"
 chmod +x "$SCRIPT_DIR/cli/ariadm_gui_stub.py"
 chmod +x "$SCRIPT_DIR/daemon/server.py"
+chmod +x "$SCRIPT_DIR/daemon/native_host.py"
 
 ln -sf "$SCRIPT_DIR/cli/ariadm.py" "$INSTALL_DIR/ariadm"
 # Stub 1 phiên bản cho lệnh cũ để báo migration (sẽ gỡ ở v2.2)
 ln -sf "$SCRIPT_DIR/cli/ariadm_gui_stub.py" "$INSTALL_DIR/ariadm-gui"
+
+# Cài Native Messaging host để Extension tự động kích hoạt daemon khi mở UI
+EXT_ID="$(python3 -c 'import hashlib,os,sys; p=os.path.realpath(sys.argv[1]); d=hashlib.sha256(p.encode()).hexdigest()[:32]; print("".join(chr(ord("a")+int(c,16)) for c in d))' "$SCRIPT_DIR/extension")"
+NM_JSON="$(python3 -c 'import json,os,sys
+path, ext_id = sys.argv[1], sys.argv[2]
+origins = [f"chrome-extension://{ext_id}/"]
+for item in os.environ.get("ARIADM_ALLOWED_EXTENSIONS", "").split(","):
+    cid = item.strip().lower()
+    if cid:
+        url = f"chrome-extension://{cid}/"
+        if url not in origins:
+            origins.append(url)
+print(json.dumps({
+    "name": "com.ariadm.daemon",
+    "description": "AriaDM Local Daemon Auto-Start Host",
+    "path": path,
+    "type": "stdio",
+    "allowed_origins": origins,
+}, indent=2))' "$SCRIPT_DIR/daemon/native_host.py" "$EXT_ID")"
+
+for browser_cfg in \
+  "$HOME/.config/BraveSoftware/Brave-Browser" \
+  "$HOME/.config/google-chrome" \
+  "$HOME/.config/chromium" \
+  "$HOME/.config/microsoft-edge"; do
+  if [ -d "$browser_cfg" ]; then
+    mkdir -p "$browser_cfg/NativeMessagingHosts"
+    printf '%s\n' "$NM_JSON" > "$browser_cfg/NativeMessagingHosts/com.ariadm.daemon.json"
+  fi
+done
 
 # Dọn desktop entry GUI cũ nếu tồn tại
 DESKTOP_DIR="$HOME/.local/share/applications"

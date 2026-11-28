@@ -18,7 +18,9 @@
 
 Hiện tại mã nguồn đang tối ưu cho Linux. Phần WebExtension (`extension/`) hoạt động đa nền tảng ngay; phần Python (`cli/`, `daemon/`) cần điều chỉnh các điểm phụ thuộc POSIX sau khi port:
 
-### A. Port sang Windows
+### A. Port & Chạy trên Windows
+
+#### Cách 1: Chạy trực tiếp trên Windows (Native, không cần WSL)
 
 1. **Bỏ kiểm tra `DISPLAY` / `WAYLAND_DISPLAY`** (`daemon/play.py`): Rẽ nhánh `sys.platform == "win32"` để không trả lỗi `422 NO_DISPLAY` trước khi mở trình phát.
 2. **Quản lý tiến trình thay cho `os.killpg` / `os.getpgid` / `SIGKILL` / `start_new_session`** (`daemon/server.py`, `daemon/play.py`, `cli/engine_router.py`):
@@ -38,6 +40,18 @@ Hiện tại mã nguồn đang tối ưu cho Linux. Phần WebExtension (`extens
    - Ép `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` khi khởi động daemon.
    - Có thể thêm `"key"` cố định trong `extension/manifest.json` để Extension ID không đổi theo đường dẫn trên Windows.
 7. **Đóng gói & chạy nền**: Thay `install.sh` bằng `install.ps1` (`winget`/`scoop` + `pip install -e .` để sinh `ariadm.exe`), chạy daemon ẩn console bằng `pythonw.exe` hoặc Task Scheduler.
+
+#### Cách 2: Chạy nhanh trên Windows thông qua WSL2 (giữ nguyên lõi Linux)
+
+Vì WSL2 chạy nhân Linux chuẩn, toàn bộ lõi POSIX (`os.killpg`, `SIGTERM`, `fcntl.flock`, `/proc/<pid>/cmdline`, `install.sh`, `yt-dlp`, `aria2c`, `ffmpeg`) hoạt động trực tiếp mà gần như không phải viết lại:
+
+1. **Kết nối Extension Windows ↔ Daemon WSL2**: WSL2 tự forward `127.0.0.1:8899` ra trình duyệt Windows (Chrome/Brave).
+2. **Xử lý Extension ID (`403 forbidden origin`)**: Load `extension/` từ đường dẫn Windows (`\\wsl.localhost\...` hoặc `C:\...`) sẽ sinh ID khác ID trên Linux → đặt `ARIADM_ALLOWED_EXTENSIONS=<extension_id_windows>` khi chạy daemon trong WSL hoặc cố định `"key"` trong `extension/manifest.json`.
+3. **Thư mục lưu file Windows**: Các ổ đĩa Windows gắn sẵn tại `/mnt/c`, `/mnt/d` đã nằm trong `allowed_roots()`; có thể lưu vào `~/Downloads` (nhanh nhất trên ext4) hoặc `/mnt/c/Users/<Ten>/Downloads`.
+4. **Mở Explorer & chạy trình phát**:
+   - `/api/open_path`: trong môi trường WSL (`WSL_DISTRO_NAME`), dùng `wslpath -w` + `explorer.exe /select,<win_path>` thay cho `xdg-open`.
+   - Trình phát media có thể chạy trực tiếp trong WSLg (Windows 11 có sẵn `DISPLAY`/`WAYLAND_DISPLAY`), hoặc gọi `mpv.exe`/`vlc.exe` của Windows qua `wslpath -w` để tận dụng tăng tốc phần cứng GPU.
+5. **Tự khởi động daemon**: Bật từ terminal WSL hoặc tạo wrapper `.bat` phía Windows gọi `wsl.exe -e python3 ...` cho Native Messaging Host.
 
 ### B. Port sang macOS (qua Homebrew)
 
