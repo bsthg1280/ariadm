@@ -1,7 +1,7 @@
 # 🚀 AriaDM — Multi-threaded Download Manager (IDM Clone)
 
 <p align="center">
-  <b>Trình quản lý và tăng tốc tải xuống đa luồng mã nguồn mở theo phong cách IDM (IDM Clone) cho Linux Desktop.</b><br>
+  <b>Trình quản lý và tăng tốc tải xuống đa luồng mã nguồn mở theo phong cách IDM (IDM Clone) cho Linux &amp; Windows Desktop.</b><br>
   <i>Sử dụng sức mạnh từ <code>aria2c</code> (16–32 luồng song song + BitTorrent) kết hợp <code>yt-dlp</code> &amp; <code>ffmpeg</code>.</i>
 </p>
 
@@ -49,7 +49,7 @@ Tiện ích mở rộng trình duyệt (Brave, Chrome, Edge...):
 - `ffmpeg`
 - `yt-dlp`
 
-### Cài đặt nhanh:
+### Cài đặt nhanh (Linux):
 ```bash
 git clone https://github.com/bsthg1280/ariadm.git
 cd ariadm
@@ -57,20 +57,76 @@ chmod +x install.sh
 ./install.sh
 ```
 
-### Khởi động Daemon cục bộ:
-```bash
-python3 daemon/server.py
+### Cài đặt trên Windows (Native — không cần WSL/Ubuntu):
+
+#### Cách 1: Dùng bản `.exe` độc lập (không cần cài Python)
+1. Tải và giải nén **`AriaDM-2.1.0-win64-sfx.exe`** (hoặc **`AriaDM-2.1.0-win64-exe.zip`**) vào một thư mục cố định (ví dụ `C:\Apps\AriaDM`). Bên trong đã kèm sẵn `ariadm.exe`, `ariadm-daemon.exe`, `ariadm-daemon-bg.exe`, `ariadm-native-host.exe`, `yt-dlp.exe`, `bin\aria2c.exe`, `bin\ffmpeg.exe` và `extension\`.
+2. Mở **PowerShell** trong thư mục vừa giải nén và chạy:
+   ```powershell
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+   .\install-exe.ps1 -AutoStartTask
+   ```
+   *(Tự động thêm vào User `PATH`, đăng ký Native Messaging Host `.exe` vào Registry cho Edge/Chrome/Brave/Chromium/Cốc Cốc, thêm Startup và bật daemon nền `127.0.0.1:8899`.)*
+3. Mở trình duyệt → bật **Developer mode** → **Load unpacked** → chọn thư mục `extension\`.
+4. *(Tùy chọn)* Cài thêm **VLC** / **VLC Redesign** hoặc **mpv** nếu muốn phát media trực tiếp từ extension.
+
+#### Cách 2: Cài từ mã nguồn & tự đóng gói (PowerShell)
+```powershell
+git clone https://github.com/bsthg1280/ariadm.git
+cd ariadm
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+.\install.ps1 -InstallDeps -AutoStartTask
 ```
+- Đóng gói Python wheel (`.whl`) và gói portable `.zip` vào `dist\`:
+  ```powershell
+  .\package_win.ps1
+  ```
+- Đóng gói thành bộ `.exe` độc lập (`dist\AriaDM\`, `.zip` và `.exe` tự giải nén) bằng PyInstaller:
+  ```powershell
+  .\package_exe.ps1
+  ```
+
+### Khởi động & Kiểm tra:
+- **Linux/macOS:**
+  ```bash
+  python3 daemon/server.py
+  ariadm doctor
+  ```
+- **Windows (mở PowerShell mới sau khi cài):**
+  ```powershell
+  ariadm doctor       # Kiểm tra công cụ & môi trường
+  ariadm-daemon       # Chạy daemon kèm log trong terminal
+  ariadm-daemon-bg    # Chạy daemon nền ẩn cửa sổ
+  ```
 
 ### Cài đặt WebExtension vào Trình duyệt:
-1. Mở `chrome://extensions/` (hoặc `brave://extensions/`).
-2. Bật **Developer mode** → bấm **Load unpacked** → chọn thư mục `extension/`.
+1. Mở `chrome://extensions/` (hoặc `brave://extensions/`, `edge://extensions/`, `coccoc://extensions/`).
+2. Bật **Developer mode** → bấm **Load unpacked** → chọn thư mục `extension/` (Extension ID cố định: `jdihmigdgmpoaehhaigegpnikhccppjn`).
+
+---
+
+## 🍎 Hướng dẫn Port sang macOS (Homebrew)
+
+Hiện tại mã nguồn đã hỗ trợ Linux và Windows Native. Phần WebExtension (`extension/`) hoạt động đa nền tảng ngay trên Chrome/Brave/Edge của macOS; phần Python (`cli/`, `daemon/`) dùng nền tảng POSIX/Unix nên `killpg`, `SIGTERM`, `start_new_session`, `fcntl.flock`, `chmod` và `install.sh` giữ nguyên được phần lớn. Khi port hoàn chỉnh sang macOS + Homebrew cần xử lý thêm các điểm sau:
+
+1. **Bỏ kiểm tra `DISPLAY` / `WAYLAND_DISPLAY` trên `darwin`** (`daemon/play.py`): macOS dùng Cocoa/AppKit nên không đặt biến X11/Wayland (tương tự nhánh `sys.platform == "win32"`).
+2. **Xác minh PID khi không có `/proc`** (`cli/compat.py` / `daemon/play.py`): macOS không có `/proc/<pid>/cmdline`; đã có fallback `ps -p <pid> -o command=` trong `cli/compat.py` để kiểm tra khi `reap_orphan_sessions()`.
+3. **Dò đường dẫn Homebrew & `.app` bundle** (`cli/compat.py`, `cli/browser_sniffer.py`, `daemon/play.py`):
+   - Dịch vụ nền `launchd` (`brew services`) mặc định không có `/opt/homebrew/bin` (Apple Silicon) và `/usr/local/bin` (Intel) trong `PATH` — cần bổ sung vào danh sách lookup cho `yt-dlp`, `aria2c`, `ffmpeg`, `mpv`.
+   - Dò ứng dụng `.app` trong `/Applications`: `VLC.app/Contents/MacOS/VLC`, `Brave Browser.app/Contents/MacOS/Brave Browser`, `Google Chrome.app/Contents/MacOS/Google Chrome` (Celluloid chỉ có trên Linux; trên macOS ưu tiên `mpv` → `vlc`).
+4. **Mở Finder & thông báo macOS** (`daemon/server.py`, `cli/compat.py`):
+   - `/api/open_path` đã hỗ trợ nhánh `sys.platform == "darwin"` dùng `open` (và `open -R <real_path>` khi `reveal=True`).
+   - Thay `notify-send` bằng `osascript -e 'display notification "..." with title "AriaDM Downloader"'`.
+5. **Allowlist ổ đĩa gắn ngoài** (`daemon/settings.py`): Bổ sung `/Volumes` vào `allowed_roots()` khi `sys.platform == "darwin"`.
+6. **Phân phối qua Homebrew**:
+   - Tạo Formula (`depends_on "python"`, `"yt-dlp"`, `"aria2"`, `"ffmpeg"`, `"mpv"`), thêm khối `service do` để người dùng chạy daemon nền bằng `brew services start` trong user Aqua GUI session.
+   - `extension/manifest.json` đã gắn sẵn `"key"` cố định nên Extension ID (`jdihmigdgmpoaehhaigegpnikhccppjn`) không bị thay đổi khi thư mục `extension/` nằm trong `Cellar` / `pkgshare`.
 
 ---
 
 ## 📝 Cập nhật & Hỗ trợ đa nền tảng
 
-Xem lịch sử cập nhật và ghi chú hướng dẫn port sang **Windows** / **macOS (Homebrew)** tại [`CHANGELOG.md`](CHANGELOG.md).
+Xem lịch sử cập nhật và chi tiết ghi chú đa nền tảng tại [`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 

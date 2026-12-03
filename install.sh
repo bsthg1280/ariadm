@@ -20,7 +20,18 @@ ln -sf "$SCRIPT_DIR/cli/ariadm.py" "$INSTALL_DIR/ariadm"
 ln -sf "$SCRIPT_DIR/cli/ariadm_gui_stub.py" "$INSTALL_DIR/ariadm-gui"
 
 # Cài Native Messaging host để Extension tự động kích hoạt daemon khi mở UI
-EXT_ID="$(python3 -c 'import hashlib,os,sys; p=os.path.realpath(sys.argv[1]); d=hashlib.sha256(p.encode()).hexdigest()[:32]; print("".join(chr(ord("a")+int(c,16)) for c in d))' "$SCRIPT_DIR/extension")"
+EXT_ID="$(python3 -c 'import base64,hashlib,json,os,sys
+ext_dir = sys.argv[1]
+mf = os.path.join(ext_dir, "manifest.json")
+raw = None
+if os.path.isfile(mf):
+    key = json.load(open(mf, encoding="utf-8")).get("key")
+    if isinstance(key, str) and key.strip():
+        raw = base64.b64decode(key.strip())
+if raw is None:
+    raw = os.path.realpath(ext_dir).encode()
+d = hashlib.sha256(raw).hexdigest()[:32]
+print("".join(chr(ord("a")+int(c,16)) for c in d))' "$SCRIPT_DIR/extension")"
 NM_JSON="$(python3 -c 'import json,os,sys
 path, ext_id = sys.argv[1], sys.argv[2]
 origins = [f"chrome-extension://{ext_id}/"]

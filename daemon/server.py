@@ -8,6 +8,7 @@ Cung cấp API REST cục bộ cổng 8899 cho WebExtension và CLI điều khi�
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -23,11 +24,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
+REPO_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parents[1]
+)
+if not getattr(sys, "frozen", False) and str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from cli import engine_router, paths, task_store
+from cli import compat, engine_router, paths, task_store
 from cli.hls import Variant
 from cli.util import categorize_file, has_direct_ext
 from daemon import play as daemon_play
@@ -64,14 +69,29 @@ _active_downloads = 0
 
 
 def _compute_unpacked_ext_id(ext_dir: Path) -> str:
-    """Derive Chromium/Brave deterministic extension ID from the unpacked directory path."""
+    """Derive Chromium/Brave/Edge deterministic extension ID from manifest key or unpacked directory path."""
+    manifest_path = ext_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            raw_key = manifest.get("key")
+            if isinstance(raw_key, str) and raw_key.strip():
+                der_bytes = base64.b64decode(raw_key.strip())
+                digest = hashlib.sha256(der_bytes).hexdigest()[:32]
+                return "".join(chr(ord("a") + int(ch, 16)) for ch in digest)
+        except Exception:
+            pass
     real = os.path.realpath(str(ext_dir))
-    digest = hashlib.sha256(real.encode("utf-8")).hexdigest()[:32]
+    raw_bytes = real.encode("utf-16le") if compat.IS_WINDOWS else real.encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:32]
     return "".join(chr(ord("a") + int(ch, 16)) for ch in digest)
 
 
+_DEFAULT_EXTENSION_ID = "jdihmigdgmpoaehhaigegpnikhccppjn"
+
+
 def _allowed_extension_ids() -> set[str]:
-    allowed = {_compute_unpacked_ext_id(REPO_ROOT / "extension")}
+    allowed = {_DEFAULT_EXTENSION_ID, _compute_unpacked_ext_id(REPO_ROOT / "extension")}
     extra = os.environ.get("ARIADM_ALLOWED_EXTENSIONS", "")
     for item in extra.split(","):
         cleaned = item.strip().lower()
@@ -193,30 +213,10 @@ def _get_token() -> str:
 
 
 def _stop_proc(proc: Any) -> None:
-    """Terminate the whole process group; escalate to SIGKILL after 5 s if needed."""
+    """Terminate the whole process group/tree; escalate to force-kill after 5 s if needed."""
     if proc is None or not hasattr(proc, "poll") or proc.poll() is not None:
         return
-    try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            proc.terminate()
-        except Exception:
-            pass
-    try:
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=1.0)
-        except Exception:
-            pass
+    compat.terminate_process_tree(proc.pid, proc=proc, wait_seconds=5.0)
 
 
 def _classify_variant(url: str) -> Variant:
@@ -238,7 +238,13 @@ def _refresh_engine_cache() -> dict[str, str | None]:
     ytdlp_ver: str | None = None
     if ytdlp_path:
         try:
-            res = subprocess.run([ytdlp_path, "--version"], capture_output=True, text=True, timeout=2.0)
+            res = subprocess.run(
+                [ytdlp_path, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                **compat.popen_detached_kwargs(True),
+            )
             ytdlp_ver = (res.stdout or "").strip() or ytdlp_path
         except Exception:
             ytdlp_ver = ytdlp_path
@@ -367,11 +373,10 @@ def _execute_download_task(
                 if os.path.exists(expected):
                     task["file_path"] = expected
             task_store.upsert_task(task_id, task)
-            if cfg.get("notify", True) and shutil.which("notify-send"):
-                subprocess.Popen([
-                    "notify-send", "-i", "dialog-information",
-                    "AriaDM Downloader", f"Đã tải xong: {task.get('title', '')}",
-                ])
+            if cfg.get("notify", True):
+                compat.send_desktop_notification(
+                    "AriaDM Downloader", f"Đã tải xong: {task.get('title', '')}"
+                )
         else:
             if task.get("status") != "cancelled":
                 task["status"] = "error"
@@ -821,10 +826,22 @@ class AriaDMHandler(BaseHTTPRequestHandler):
             if not os.path.exists(real_path):
                 self._send_json(404, {"error": "path not found"})
                 return
-            target = os.path.dirname(real_path) if (reveal and not os.path.isdir(real_path)) else real_path
-            opener = shutil.which("xdg-open") or "xdg-open"
             try:
-                subprocess.Popen([opener, target], start_new_session=True)
+                if compat.IS_WINDOWS:
+                    if reveal and not os.path.isdir(real_path):
+                        subprocess.Popen(["explorer.exe", f"/select,{real_path}"])
+                    else:
+                        target = os.path.dirname(real_path) if (reveal and not os.path.isdir(real_path)) else real_path
+                        os.startfile(target)
+                elif sys.platform == "darwin":
+                    if reveal and not os.path.isdir(real_path):
+                        subprocess.Popen(["open", "-R", real_path])
+                    else:
+                        subprocess.Popen(["open", real_path])
+                else:
+                    target = os.path.dirname(real_path) if (reveal and not os.path.isdir(real_path)) else real_path
+                    opener = shutil.which("xdg-open") or "xdg-open"
+                    subprocess.Popen([opener, target], start_new_session=True)
                 self._send_json(200, {"status": "ok"})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
@@ -991,6 +1008,8 @@ def install_signal_handlers(server: ThreadingHTTPServer) -> None:
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _handle_signal)
 
 
 def create_server(host: str = "127.0.0.1", port: int = PORT) -> ThreadingHTTPServer:
@@ -998,6 +1017,17 @@ def create_server(host: str = "127.0.0.1", port: int = PORT) -> ThreadingHTTPSer
 
 
 def main() -> None:
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            log_file = paths.ensure_dir(paths.cache_dir(), mode=0o700) / "daemon.log"
+            fh = open(log_file, "a", encoding="utf-8", errors="replace", buffering=1)
+            if sys.stdout is None:
+                sys.stdout = fh
+            if sys.stderr is None:
+                sys.stderr = fh
+        except OSError:
+            pass
+    compat.configure_stdio_utf8()
     port = int(os.environ.get("ARIADM_PORT") or PORT)
     daemon_play.reap_orphan_sessions()
     server = create_server("127.0.0.1", port)

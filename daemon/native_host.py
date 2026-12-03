@@ -12,8 +12,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 _REAL_FILE = os.path.realpath(__file__)
-REPO_ROOT = Path(_REAL_FILE).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
+REPO_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(_REAL_FILE).resolve().parents[1]
+)
+if not getattr(sys, "frozen", False) and str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from cli import daemon_ctl  # noqa: E402
@@ -51,6 +55,11 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        import msvcrt
+
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
     req = read_native_message(sys.stdin.buffer)
     if req is None:
         return 0

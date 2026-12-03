@@ -20,9 +20,14 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 ariadm = "cli.ariadm:main"
+ariadm-daemon = "daemon.server:main"
+ariadm-gui = "cli.ariadm_gui_stub:main"
+
+[project.gui-scripts]
+ariadm-daemon-bg = "daemon.server:main"
 
 [tool.setuptools]
-packages = ["cli"]
+packages = ["cli", "daemon"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

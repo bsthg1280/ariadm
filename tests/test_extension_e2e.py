@@ -281,6 +281,10 @@ class ExtensionE2ETests(unittest.TestCase):
 
         with sync_playwright() as p:
             exe = find_browser_executable()
+            if exe and os.path.basename(exe).lower() == "msedge.exe":
+                self.skipTest("Microsoft Edge blocks sideloaded --load-extension in automated E2E")
+            if not exe and not os.path.exists(p.chromium.executable_path):
+                self.skipTest("playwright chromium or brave/chrome binary required for extension E2E")
             launch_kwargs = {
                 "headless": False,
                 "args": [

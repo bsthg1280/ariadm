@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-from cli import paths
+from cli import compat, paths
 from cli.engine_router import clean_header_value, find_ffmpeg, sanitize_user_agent
 from cli.util import sanitize_filename
 
@@ -209,6 +209,7 @@ def _ffmpeg_to_srt(raw: bytes, ext_hint: str) -> str:
             [ffmpeg, "-y", "-loglevel", "error", "-i", in_path, "-c:s", "srt", out_path],
             capture_output=True,
             timeout=15.0,
+            **compat.popen_detached_kwargs(True),
         )
         if res.returncode == 0 and os.path.isfile(out_path):
             return Path(out_path).read_text(encoding="utf-8", errors="replace")

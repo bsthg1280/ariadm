@@ -36,6 +36,7 @@ class DaemonApiTests(unittest.TestCase):
                 "ARIADM_CACHE_DIR",
                 "ARIADM_CONFIG_DIR",
                 "HOME",
+                "USERPROFILE",
                 "ARIADM_TOKEN",
                 "ARIADM_ALLOW_ANY_DIR",
                 "ARIADM_ALLOWED_EXTENSIONS",
@@ -45,6 +46,7 @@ class DaemonApiTests(unittest.TestCase):
         os.environ["ARIADM_CACHE_DIR"] = self.tmp_cache
         os.environ["ARIADM_CONFIG_DIR"] = self.tmp_cfg
         os.environ["HOME"] = self.tmp_home
+        os.environ["USERPROFILE"] = self.tmp_home
         os.environ.pop("ARIADM_TOKEN", None)
         os.environ.pop("ARIADM_ALLOW_ANY_DIR", None)
         os.environ.pop("ARIADM_ALLOWED_EXTENSIONS", None)
@@ -169,7 +171,11 @@ class DaemonApiTests(unittest.TestCase):
         self.assertEqual(updated["max_players"], 4)
 
         # Outside allowlist -> 400 and must NOT create directory
-        bad_dir = "/tmp/ariadm-forbidden-test-dir-should-not-exist"
+        if sys.platform == "win32":
+            sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
+            bad_dir = f"{sys_drive}\\ariadm-forbidden-test-dir-should-not-exist"
+        else:
+            bad_dir = "/tmp/ariadm-forbidden-test-dir-should-not-exist"
         if os.path.exists(bad_dir):
             shutil.rmtree(bad_dir)
         code, err = self._req("POST", "/api/settings", {"download_dir": bad_dir})
@@ -180,9 +186,10 @@ class DaemonApiTests(unittest.TestCase):
         code, _ = self._req("POST", "/api/settings", {"download_dir": os.path.join(self.tmp_home, "../etc")})
         self.assertEqual(code, 400)
 
-        # File permissions 0600
-        mode = os.stat(paths.config_dir() / "settings.json").st_mode & 0o777
-        self.assertEqual(mode, 0o600)
+        # File permissions 0600 (POSIX)
+        if sys.platform != "win32":
+            mode = os.stat(paths.config_dir() / "settings.json").st_mode & 0o777
+            self.assertEqual(mode, 0o600)
 
     def test_open_path_allowlist_and_symlinks(self):
         target = os.path.join(self.tmp_home, "Downloads", "sample.txt")
@@ -194,18 +201,26 @@ class DaemonApiTests(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(res["status"], "ok")
             args, kwargs = popen_mock.call_args
-            self.assertEqual(args[0][1], os.path.realpath(os.path.dirname(target)))
+            if sys.platform == "win32":
+                self.assertEqual(args[0], ["explorer.exe", f"/select,{os.path.realpath(target)}"])
+            else:
+                self.assertEqual(args[0][1], os.path.realpath(os.path.dirname(target)))
             self.assertFalse(kwargs.get("shell", False))
 
         # Outside allowlist -> 403
-        code, _ = self._req("POST", "/api/open_path", {"path": "/etc/passwd"})
+        outside_sys = r"C:\Windows\System32\drivers\etc\hosts" if sys.platform == "win32" else "/etc/passwd"
+        code, _ = self._req("POST", "/api/open_path", {"path": outside_sys})
         self.assertEqual(code, 403)
 
         # Symlink escaping allowlist -> 403
         symlink_path = os.path.join(self.tmp_home, "Downloads", "escape")
-        os.symlink("/etc/passwd", symlink_path)
-        code, _ = self._req("POST", "/api/open_path", {"path": symlink_path})
-        self.assertEqual(code, 403)
+        try:
+            os.symlink(outside_sys, symlink_path)
+        except OSError:
+            symlink_path = None
+        if symlink_path is not None:
+            code, _ = self._req("POST", "/api/open_path", {"path": symlink_path})
+            self.assertEqual(code, 403)
 
         # Missing file inside allowlist -> 404
         code, _ = self._req("POST", "/api/open_path", {"path": os.path.join(self.tmp_home, "Downloads", "missing.txt")})
@@ -289,10 +304,12 @@ class DaemonApiTests(unittest.TestCase):
         self.assertFalse(os.path.exists(inside_path))
 
     def test_cancel_stubborn_process_group_killed_within_6s(self):
-        # Process ignoring SIGTERM so SIGKILL escalation is exercised (AC-19.3)
+        # Process ignoring SIGTERM so SIGKILL/taskkill escalation is exercised (AC-19.3)
+        from cli import compat
+        spawn_kw = compat.popen_detached_kwargs(True)
         proc = subprocess.Popen(
             [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
-            start_new_session=True,
+            **spawn_kw,
         )
         try:
             with srv._lock:
@@ -395,17 +412,20 @@ class DaemonApiTests(unittest.TestCase):
         )
         env = dict(os.environ)
         env["PYTHONPATH"] = str(srv.REPO_ROOT)
+        popen_extra = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {}
         proc = subprocess.Popen(
             [sys.executable, "-c", code],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            **popen_extra,
         )
         try:
             ready = proc.stdout.readline().strip()
             self.assertEqual(ready, "READY")
-            proc.send_signal(signal.SIGTERM)
+            sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM) if sys.platform == "win32" else signal.SIGTERM
+            proc.send_signal(sig)
             out, err = proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 0, msg=err)
             self.assertIn("CLEAN_EXIT", out)

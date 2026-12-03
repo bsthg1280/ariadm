@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import os
 import unittest
 
 from cli.util import (
@@ -26,8 +27,9 @@ class FilenameTests(unittest.TestCase):
         self.assertEqual(sanitize_filename("..."), "video")
 
     def test_output_template(self):
-        self.assertEqual(split_template("Phim.mp4", "/tmp", "title"), "/tmp/Phim.mp4")
-        self.assertEqual(split_template("Phim", "/tmp", "title"), "/tmp/Phim.%(ext)s")
+        tmp_abs = os.path.abspath("/tmp")
+        self.assertEqual(split_template("Phim.mp4", "/tmp", "title"), os.path.join(tmp_abs, "Phim.mp4"))
+        self.assertEqual(split_template("Phim", "/tmp", "title"), os.path.join(tmp_abs, "Phim.%(ext)s"))
         self.assertEqual(split_template("%(title)s.%(ext)s", "/tmp", "title"),
                          "%(title)s.%(ext)s")
 

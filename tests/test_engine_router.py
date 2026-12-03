@@ -47,7 +47,7 @@ class PlanTests(unittest.TestCase):
             dest_dir="/tmp/ariadm-test", connections=16,
         )
         if find_aria2c():
-            self.assertTrue(plan.argv[0].endswith("aria2c"))
+            self.assertTrue(os.path.basename(plan.argv[0]).lower().removesuffix(".exe") == "aria2c")
             self.assertEqual(plan.engine, "aria2c")
             self.assertIn("-x16", plan.argv)
             self.assertIn("-s16", plan.argv)
@@ -72,7 +72,7 @@ class PlanTests(unittest.TestCase):
             Variant(url="magnet:?xt=urn:btih:abc&dn=Test", kind="torrent"),
             dest_dir="/tmp/ariadm-test",
         )
-        self.assertTrue(plan.argv[0].endswith("aria2c"))
+        self.assertTrue(os.path.basename(plan.argv[0]).lower().removesuffix(".exe") == "aria2c")
         self.assertEqual(plan.engine, "aria2c")
         self.assertIn("--seed-time=0", plan.argv)
         self.assertIn("-d", plan.argv)
@@ -85,7 +85,7 @@ class PlanTests(unittest.TestCase):
         self.assertIsInstance(plan.argv, list)
         self.assertTrue(all(isinstance(arg, str) for arg in plan.argv))
         self.assertFalse(any(arg == "shell=True" for arg in plan.argv))
-        self.assertTrue(plan.argv[0].endswith("yt-dlp"))
+        self.assertTrue(os.path.basename(plan.argv[0]).lower().removesuffix(".exe") == "yt-dlp")
 
     def test_output_sanitised(self):
         plan = build_plan(

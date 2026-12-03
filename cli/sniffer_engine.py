@@ -23,7 +23,9 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from cli import compat
 from cli.browser_sniffer import BrowserSniffer, SniffResult
+from cli.engine_router import find_ytdlp
 from cli.hls import Variant, estimate_size, probe_playlist
 from cli.report import AriaDMError
 from cli.util import (
@@ -258,10 +260,7 @@ class VideoSniffer:
 
     # --------------------------------------------------------------- yt-dlp
     def _resolve_ytdlp(self, page_url: str) -> ResolveResult | None:
-        ytdlp = shutil.which("yt-dlp") or (
-            os.path.expanduser("~/.local/bin/yt-dlp")
-            if os.path.exists(os.path.expanduser("~/.local/bin/yt-dlp")) else None
-        )
+        ytdlp = find_ytdlp()
         if not ytdlp:
             self._last_ytdlp_error = "yt-dlp not found"
             return None

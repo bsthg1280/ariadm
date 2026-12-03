@@ -56,11 +56,12 @@ class DaemonPlayTests(unittest.TestCase):
 
         self.orig_env = {
             k: os.environ.get(k)
-            for k in ("ARIADM_CACHE_DIR", "ARIADM_CONFIG_DIR", "HOME", "DISPLAY", "WAYLAND_DISPLAY", "ARIADM_TOKEN")
+            for k in ("ARIADM_CACHE_DIR", "ARIADM_CONFIG_DIR", "HOME", "USERPROFILE", "DISPLAY", "WAYLAND_DISPLAY", "ARIADM_TOKEN")
         }
         os.environ["ARIADM_CACHE_DIR"] = self.tmp_cache
         os.environ["ARIADM_CONFIG_DIR"] = self.tmp_cfg
         os.environ["HOME"] = self.tmp_home
+        os.environ["USERPROFILE"] = self.tmp_home
         os.environ["DISPLAY"] = ":0"
         os.environ.pop("ARIADM_TOKEN", None)
 
@@ -69,6 +70,7 @@ class DaemonPlayTests(unittest.TestCase):
             daemon_play._player_cache["ts"] = 0.0
             daemon_play._player_cache["players"] = []
             daemon_play._last_log_path = ""
+            daemon_play._last_log_cleanup_ts = 0.0
 
         self.server = srv.create_server("127.0.0.1", 0)
         self.port = self.server.server_port
@@ -186,7 +188,7 @@ class DaemonPlayTests(unittest.TestCase):
 
         with mock.patch("daemon.play.detect_players", return_value=players), \
                 mock.patch("daemon.play.subprocess.Popen", side_effect=fake_popen), \
-                mock.patch("daemon.play.os.killpg", side_effect=lambda pgid, sig: None):
+                mock.patch("daemon.play.compat.terminate_process_tree", return_value=None):
             code, res = self._req("POST", "/api/play", {
                 "url": "https://cdn.example.com/master.m3u8",
                 "referer": "https://example.com/watch\r\nX-Evil: 1",
@@ -204,7 +206,8 @@ class DaemonPlayTests(unittest.TestCase):
             self.assertNotIn("supersecret", " ".join(argv))
             inc = [a for a in argv if a.startswith("--include=")][0].split("=", 1)[1]
             self.assertTrue(os.path.exists(inc))
-            self.assertEqual(os.stat(inc).st_mode & 0o777, 0o600)
+            if sys.platform != "win32":
+                self.assertEqual(os.stat(inc).st_mode & 0o777, 0o600)
             with open(inc, encoding="utf-8") as hdr_f:
                 content = hdr_f.read()
             self.assertIn("Cookie: sid=supersecret", content)
@@ -286,7 +289,8 @@ class DaemonPlayTests(unittest.TestCase):
         self.assertEqual(err["code"], "INVALID_REQUEST")
 
         # File outside allowlist -> 403 PATH_FORBIDDEN
-        code, err = self._req("POST", "/api/play", {"file_path": "/etc/passwd"})
+        outside_sys = r"C:\Windows\System32\drivers\etc\hosts" if sys.platform == "win32" else "/etc/passwd"
+        code, err = self._req("POST", "/api/play", {"file_path": outside_sys})
         self.assertEqual(code, 403)
         self.assertEqual(err["code"], "PATH_FORBIDDEN")
 
@@ -301,10 +305,11 @@ class DaemonPlayTests(unittest.TestCase):
             self.assertEqual(code, 404)
             self.assertEqual(err["code"], "NO_PLAYER")
 
-        # No DISPLAY / WAYLAND_DISPLAY -> 422 NO_DISPLAY
+        # No DISPLAY / WAYLAND_DISPLAY -> 422 NO_DISPLAY (Linux/POSIX)
         os.environ.pop("DISPLAY", None)
         os.environ.pop("WAYLAND_DISPLAY", None)
-        code, err = self._req("POST", "/api/play", {"url": "https://example.com/v.mp4"})
+        with mock.patch("daemon.play.compat.IS_WINDOWS", False):
+            code, err = self._req("POST", "/api/play", {"url": "https://example.com/v.mp4"})
         self.assertEqual(code, 422)
         self.assertEqual(err["code"], "NO_DISPLAY")
 
@@ -323,20 +328,24 @@ class DaemonPlayTests(unittest.TestCase):
         with open(stale_hdr, "w", encoding="utf-8") as f:
             f.write('referrer="https://stale.example.com"\n')
 
+        from cli import compat
+        spawn_kw = compat.popen_detached_kwargs(True)
         orphan_proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)", "--marker", orphan_hdr],
-            start_new_session=True,
+            **spawn_kw,
         )
         unrelated_proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)", "--other"],
-            start_new_session=True,
+            **spawn_kw,
         )
         try:
+            orphan_pgid = os.getpgid(orphan_proc.pid) if hasattr(os, "getpgid") else None
+            unrelated_pgid = os.getpgid(unrelated_proc.pid) if hasattr(os, "getpgid") else None
             with open(play_dir / "deadbeef.session.json", "w", encoding="utf-8") as f:
                 json.dump({
                     "id": "deadbeef",
                     "pid": orphan_proc.pid,
-                    "pgid": os.getpgid(orphan_proc.pid),
+                    "pgid": orphan_pgid,
                     "player": "python",
                     "player_path": sys.executable,
                     "header_file": orphan_hdr,
@@ -347,7 +356,7 @@ class DaemonPlayTests(unittest.TestCase):
                 json.dump({
                     "id": "reusedpid",
                     "pid": unrelated_proc.pid,
-                    "pgid": os.getpgid(unrelated_proc.pid),
+                    "pgid": unrelated_pgid,
                     "player": "mpv",
                     "player_path": "/usr/bin/mpv",
                     "header_file": "/tmp/does-not-exist",
@@ -422,7 +431,7 @@ class DaemonPlayTests(unittest.TestCase):
         try:
             with mock.patch("daemon.play.detect_players", return_value=players), \
                     mock.patch("daemon.play.subprocess.Popen", side_effect=lambda argv, **kw: (spawned_argvs.append(argv), FakePlayerProc())[1]), \
-                    mock.patch("daemon.play.os.killpg", side_effect=lambda pgid, sig: None):
+                    mock.patch("daemon.play.compat.terminate_process_tree", return_value=None):
                 # 1. Play with mpv + subtitle_url (VTT -> SRT pre-downloaded)
                 c1, r1 = self._req("POST", "/api/play", {
                     "url": "https://cdn.example.com/v1.mp4",
@@ -473,6 +482,99 @@ class DaemonPlayTests(unittest.TestCase):
         finally:
             srv_sub.shutdown()
             srv_sub.server_close()
+
+    def test_browser_ua_omitted_logging_and_7day_cleanup(self):
+        import time
+
+        spawned_argvs = []
+        fake_procs = []
+
+        def fake_popen(argv, **kwargs):
+            spawned_argvs.append((argv, kwargs))
+            p = FakePlayerProc()
+            fake_procs.append(p)
+            return p
+
+        players = [
+            {"id": "mpv", "path": "/usr/bin/mpv", "version": "0.41.0", "capabilities": ["hls", "dash", "page", "cookies", "audio_only"]},
+        ]
+
+        with mock.patch("daemon.play.detect_players", return_value=players), \
+                mock.patch("daemon.play.subprocess.Popen", side_effect=fake_popen), \
+                mock.patch("daemon.play.compat.terminate_process_tree", return_value=None):
+            # 1. Chrome UA must NOT be written to headers.conf (avoids Cloudflare JA3/UA mismatch),
+            #    while referer and cookies stay intact.
+            chrome_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            code, res = self._req("POST", "/api/play", {
+                "url": "https://c.surrit.com/123/video.m3u8",
+                "referer": "https://missav.ws/vi/cen-031-uncensored-leak",
+                "cookies": "__cf_bm=abc123",
+                "ua": chrome_ua,
+                "player": "mpv",
+            })
+            self.assertEqual(code, 200)
+            argv, popen_kw = spawned_argvs[-1]
+            self.assertIn("--term-status-msg=", argv)
+            self.assertNotIn("--no-terminal", argv)
+            self.assertEqual(popen_kw.get("stdin"), subprocess.DEVNULL)
+            inc = [a for a in argv if a.startswith("--include=")][0].split("=", 1)[1]
+            with open(inc, encoding="utf-8") as hdr_f:
+                hdr_text = hdr_f.read()
+            self.assertNotIn("user-agent=", hdr_text)
+            self.assertIn('referrer="https://missav.ws/vi/cen-031-uncensored-leak"', hdr_text)
+            self.assertIn('http-header-fields="Cookie: __cf_bm=abc123"', hdr_text)
+
+            # Log file must start with sanitized metadata and capture abnormal exit
+            log_path = daemon_play.last_play_log_path()
+            self.assertTrue(os.path.isfile(log_path))
+            fake_procs[-1].returncode = 2
+            fake_procs[-1]._done.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and daemon_play.list_sessions():
+                time.sleep(0.02)
+            with open(log_path, encoding="utf-8") as log_f:
+                log_text = log_f.read()
+            self.assertIn("[ariadm]", log_text)
+            self.assertIn("start player=mpv", log_text)
+            self.assertIn("exited (exit code 2)", log_text)
+            self.assertNotIn("__cf_bm=abc123", log_text)
+
+            # 2. Only browser UA without referer/cookies -> no empty headers.conf created
+            code2, _ = self._req("POST", "/api/play", {
+                "url": "https://cdn.example.com/only-ua.m3u8",
+                "ua": chrome_ua,
+                "player": "mpv",
+            })
+            self.assertEqual(code2, 200)
+            argv2, _ = spawned_argvs[-1]
+            self.assertFalse(any(a.startswith("--include=") for a in argv2))
+
+            # 3. Non-browser custom UA is preserved
+            code3, _ = self._req("POST", "/api/play", {
+                "url": "https://cdn.example.com/custom-ua.m3u8",
+                "ua": "CustomStreamClient/2.0",
+                "player": "mpv",
+            })
+            self.assertEqual(code3, 200)
+            argv3, _ = spawned_argvs[-1]
+            inc3 = [a for a in argv3 if a.startswith("--include=")][0].split("=", 1)[1]
+            with open(inc3, encoding="utf-8") as hdr3_f:
+                self.assertIn('user-agent="CustomStreamClient/2.0"', hdr3_f.read())
+
+        # 4. 7-day periodic log cleanup removes old logs (>7d) and keeps fresh logs
+        play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
+        old_log = play_dir / "old00001.log"
+        fresh_log = play_dir / "fresh001.log"
+        old_log.write_text("old", encoding="utf-8")
+        fresh_log.write_text("fresh", encoding="utf-8")
+        now_ts = time.time()
+        os.utime(old_log, (now_ts - 8 * 86400, now_ts - 8 * 86400))
+        os.utime(fresh_log, (now_ts - 2 * 86400, now_ts - 2 * 86400))
+
+        removed = daemon_play.cleanup_old_play_logs(max_age_days=7, now=now_ts)
+        self.assertGreaterEqual(removed, 1)
+        self.assertFalse(old_log.exists())
+        self.assertTrue(fresh_log.exists())
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ for _path in (REPO_ROOT, CLI_DIR):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from cli import __version__, daemon_ctl, paths, task_store
+from cli import __version__, compat, daemon_ctl, paths, task_store
 from cli.browser_sniffer import find_browser_executable
 from cli.engine_router import (
     build_plan,
@@ -849,6 +849,7 @@ def cmd_serve(args, reporter: Reporter) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    compat.configure_stdio_utf8()
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
     args = parser.parse_args(normalise_argv(argv))

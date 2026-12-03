@@ -16,13 +16,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from cli import paths
+from cli import compat, paths
 from cli.util import categorize_file
-
-try:  # POSIX only; Windows falls back to the in-process lock.
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None
 
 _lock = threading.RLock()
 DAEMON_URL = "http://127.0.0.1:8899"
@@ -97,23 +92,8 @@ def _mutation_lock():
     and the later save silently drops the other task's update.
     """
     with _lock:
-        if fcntl is None:
+        with compat.file_lock(_store_file().with_suffix(".lock")):
             yield
-            return
-        lock_path = _store_file().with_suffix(".lock")
-        try:
-            handle = open(lock_path, "w")
-        except OSError:
-            yield
-            return
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            finally:
-                handle.close()
 
 
 def load_tasks() -> dict[str, dict[str, Any]]:

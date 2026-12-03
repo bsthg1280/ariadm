@@ -4,7 +4,17 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+_IS_WINDOWS = sys.platform == "win32"
+
+
+def _win_app_dir(env_name: str, fallback_rel: str) -> Path:
+    value = os.environ.get(env_name)
+    if value:
+        return Path(value).expanduser()
+    return Path.home() / fallback_rel
 
 
 def _xdg(env_name: str, fallback: str) -> Path:
@@ -18,6 +28,8 @@ def cache_dir() -> Path:
     override = os.environ.get("ARIADM_CACHE_DIR")
     if override:
         return Path(override).expanduser()
+    if _IS_WINDOWS:
+        return _win_app_dir("LOCALAPPDATA", "AppData/Local") / "ariadm" / "cache"
     return _xdg("XDG_CACHE_HOME", ".cache") / "ariadm"
 
 
@@ -25,6 +37,8 @@ def data_dir() -> Path:
     override = os.environ.get("ARIADM_DATA_DIR")
     if override:
         return Path(override).expanduser()
+    if _IS_WINDOWS:
+        return _win_app_dir("LOCALAPPDATA", "AppData/Local") / "ariadm" / "data"
     return _xdg("XDG_DATA_HOME", ".local/share") / "ariadm"
 
 
@@ -32,6 +46,8 @@ def config_dir() -> Path:
     override = os.environ.get("ARIADM_CONFIG_DIR")
     if override:
         return Path(override).expanduser()
+    if _IS_WINDOWS:
+        return _win_app_dir("APPDATA", "AppData/Roaming") / "ariadm"
     return _xdg("XDG_CONFIG_HOME", ".config") / "ariadm"
 
 

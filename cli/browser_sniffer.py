@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from cli import paths
+from cli import compat, paths
 from cli.hls import PlaylistInfo, Variant, probe_playlist
 from cli.report import AriaDMError
 from cli.util import host_of, sanitize_filename, sha1_hex, validate_url
@@ -101,14 +101,28 @@ class SniffResult:
 
 
 def find_browser_executable() -> str | None:
-    for name in (
+    if compat.IS_WINDOWS:
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        prog_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+        prog_files_x86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+        extra_paths = [
+            prog_files / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            prog_files_x86 / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            local_app / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            prog_files / "Google" / "Chrome" / "Application" / "chrome.exe",
+            prog_files_x86 / "Google" / "Chrome" / "Application" / "chrome.exe",
+            local_app / "Google" / "Chrome" / "Application" / "chrome.exe",
+            prog_files_x86 / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            prog_files / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+        ]
+        return compat.find_executable(
+            ("brave", "chrome", "msedge"),
+            extra_paths=extra_paths,
+        )
+    return compat.find_executable((
         "brave", "brave-browser", "brave-browser-stable",
         "chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
-    ):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    ))
 
 
 def _load_sync_playwright():
@@ -211,20 +225,22 @@ def _clean_stale_profile_locks(profile_dir: str) -> None:
     """Remove stale Chromium Singleton* files left by crashed/killed browser runs."""
     p = Path(profile_dir)
     lock_link = p / "SingletonLock"
-    if not lock_link.is_symlink():
+    if not lock_link.exists() and not lock_link.is_symlink():
         return
-    try:
-        target = os.readlink(lock_link)
-        pid_part = target.rsplit("-", 1)[-1]
-        pid = int(pid_part)
-        os.kill(pid, 0)
-        return  # Process still alive
-    except (OSError, ValueError):
-        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            try:
-                (p / name).unlink(missing_ok=True)
-            except OSError:
-                pass
+    if lock_link.is_symlink():
+        try:
+            target = os.readlink(lock_link)
+            pid_part = target.rsplit("-", 1)[-1]
+            pid = int(pid_part)
+            if compat.is_pid_alive(pid):
+                return
+        except (OSError, ValueError):
+            pass
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        try:
+            (p / name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class BrowserSniffer:

@@ -13,9 +13,13 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+dist/
+build/
+*.egg-info/
 
 # Internal notes, drafts & detailed specs (kept local only)
 BAO_CAO_IDM.md
+HANDOFF_ARIADM.md
 HANDOFF_IDM.md
 báo cáo.md
 idm_log.md

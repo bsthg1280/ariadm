@@ -15,21 +15,30 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from cli import paths
+from cli import compat, paths
 from cli.engine_router import clean_header_value, find_ytdlp, sanitize_user_agent
 from cli.hls import probe_playlist
 from cli.util import has_direct_ext
 from daemon import settings as daemon_settings
 from daemon import subtitles as daemon_subtitles
 
+_ORIG_SHUTIL_WHICH = shutil.which
+
 _PLAYER_CACHE_TTL = 60.0
 _MAX_LOG_BYTES = 2 * 1024 * 1024
+_LOG_RETENTION_DAYS = 7
+_LOG_CLEANUP_INTERVAL_SECONDS = 3600.0
 _STOP_WAIT_SECONDS = 2.0
+_BROWSER_UA_RE = re.compile(
+    r"\b(?:Mozilla/\d|Chrome/\d|Chromium/\d|Edg/\d|OPR/\d|Firefox/\d|Safari/\d|AppleWebKit/\d)",
+    re.IGNORECASE,
+)
 
 _play_lock = threading.RLock()
 _player_cache: dict[str, Any] = {"ts": 0.0, "players": []}
 _sessions: dict[str, dict[str, Any]] = {}
 _last_log_path: str = ""
+_last_log_cleanup_ts: float = 0.0
 
 
 class PlayError(Exception):
@@ -48,12 +57,27 @@ def _clean_title(title: str | None) -> str:
 
 
 def _extract_version(binary_path: str) -> str:
+    if compat.IS_WINDOWS and os.path.basename(binary_path).lower() in ("vlc.exe", "vlc"):
+        pe_ver = compat.win_pe_version(binary_path)
+        if pe_ver:
+            return pe_ver
+        news = Path(binary_path).resolve().parent / "NEWS.txt"
+        if news.is_file():
+            try:
+                head = news.read_text(encoding="utf-8", errors="ignore")[:300]
+                m = re.search(r"(\d+\.\d+(?:\.\d+)*[^\s:]*)", head)
+                if m:
+                    return m.group(1)
+            except OSError:
+                pass
+        return "--"
     try:
         res = subprocess.run(
             [binary_path, "--version"],
             capture_output=True,
             text=True,
             timeout=2.0,
+            **compat.popen_detached_kwargs(True),
         )
         out = (res.stdout or res.stderr or "").strip()
         if not out:
@@ -63,6 +87,27 @@ def _extract_version(binary_path: str) -> str:
         return m.group(1) if m else first_line[:64]
     except Exception:
         return "--"
+
+
+def _find_windows_player_fallback(pid: str, names: tuple[str, ...]) -> str | None:
+    if not compat.IS_WINDOWS or shutil.which is not _ORIG_SHUTIL_WHICH:
+        return None
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    prog_files = Path(os.environ.get("ProgramFiles") or r"C:\Program Files")
+    prog_files_x86 = Path(os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)")
+    extra_by_id = {
+        "mpv": [
+            prog_files / "mpv" / "mpv.exe",
+            prog_files / "mpv.net" / "mpvnet.exe",
+            local_app / "Programs" / "mpv" / "mpv.exe",
+        ],
+        "vlc": [
+            local_app / "Programs" / "VLC Redesign" / "vlc.exe",
+            prog_files / "VideoLAN" / "VLC" / "vlc.exe",
+            prog_files_x86 / "VideoLAN" / "VLC" / "vlc.exe",
+        ],
+    }
+    return compat.find_executable(names, extra_paths=extra_by_id.get(pid, ()))
 
 
 def _probe_player_list(*, with_version: bool) -> list[dict[str, Any]]:
@@ -78,6 +123,8 @@ def _probe_player_list(*, with_version: bool) -> list[dict[str, Any]]:
             bin_path = shutil.which(name)
             if bin_path:
                 break
+        if bin_path is None:
+            bin_path = _find_windows_player_fallback(pid, names)
         if bin_path:
             found.append({
                 "id": pid,
@@ -143,17 +190,28 @@ def _mpv_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _write_mpv_header_file(session_id: str, referer: str, ua: str, cookies: str) -> str:
-    play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
-    header_path = play_dir / f"{session_id}.headers.conf"
+def _is_browser_user_agent(ua: str) -> bool:
+    """Return True if `ua` looks like a browser User-Agent string.
+
+    Cloudflare and similar CDNs reject ffmpeg/libmpv TLS connections that spoof
+    a browser User-Agent, whereas mpv's native User-Agent + Referer succeeds.
+    """
+    return bool(ua and _BROWSER_UA_RE.search(ua))
+
+
+def _write_mpv_header_file(session_id: str, referer: str, ua: str, cookies: str) -> str | None:
     lines: list[str] = []
-    if ua:
+    if ua and not _is_browser_user_agent(ua):
         lines.append(f'user-agent="{_mpv_escape(ua)}"')
     if referer:
         lines.append(f'referrer="{_mpv_escape(referer)}"')
     if cookies:
         lines.append(f'http-header-fields="Cookie: {_mpv_escape(cookies)}"')
-    content = "\n".join(lines) + ("\n" if lines else "")
+    if not lines:
+        return None
+    play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
+    header_path = play_dir / f"{session_id}.headers.conf"
+    content = "\n".join(lines) + "\n"
     fd = os.open(str(header_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(content)
@@ -169,6 +227,70 @@ def _remove_file_silent(path: str | None) -> None:
             os.unlink(path)
     except OSError:
         pass
+
+
+def _format_exit_reason(rc: int | None) -> str:
+    if rc is None:
+        return ""
+    if rc < 0:
+        sig_num = -rc
+        try:
+            sig_name = signal.Signals(sig_num).name
+            return f"signal {sig_num} ({sig_name})"
+        except ValueError:
+            return f"signal {sig_num}"
+    return f"exit code {rc}"
+
+
+def _append_play_log(log_path: str | None, line: str) -> None:
+    if not log_path or not line:
+        return
+    try:
+        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line.rstrip("\n") + "\n")
+        paths.chmod_private(log_path, 0o600)
+    except OSError:
+        pass
+
+
+def cleanup_old_play_logs(
+    max_age_days: int = _LOG_RETENTION_DAYS,
+    *,
+    now: float | None = None,
+) -> int:
+    """Delete play log files older than `max_age_days` days."""
+    play_dir = paths.play_log_dir()
+    if not play_dir.exists():
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - max(1, int(max_age_days)) * 86400.0
+    with _play_lock:
+        active_logs = {
+            os.path.realpath(str(s["log_path"]))
+            for s in _sessions.values()
+            if s.get("log_path")
+        }
+    removed = 0
+    for log_file in sorted(play_dir.glob("*.log")):
+        try:
+            if os.path.realpath(str(log_file)) in active_logs:
+                continue
+            if log_file.stat().st_mtime < cutoff:
+                log_file.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _maybe_cleanup_old_play_logs() -> None:
+    global _last_log_cleanup_ts
+    now = time.monotonic()
+    with _play_lock:
+        if _last_log_cleanup_ts > 0 and (now - _last_log_cleanup_ts) < _LOG_CLEANUP_INTERVAL_SECONDS:
+            return
+        _last_log_cleanup_ts = now
+    cleanup_old_play_logs()
 
 
 def _trim_log_file(log_path: str) -> None:
@@ -232,7 +354,7 @@ def build_player_argv(
     if player_id == "mpv":
         argv = [
             player_path,
-            "--no-terminal",
+            "--term-status-msg=",
             "--force-window=yes",
             "--keep-open=no",
             f"--force-media-title={clean_title}",
@@ -295,40 +417,8 @@ def build_player_argv(
 
 
 def _kill_pid_or_pgid(pid: int, pgid: int | None = None) -> None:
-    """Terminate process (group) cleanly with SIGTERM then SIGKILL fallback."""
-    if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
-        return
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-
-    target_pgid = pgid if isinstance(pgid, int) and pgid > 1 and pgid != os.getpgrp() else None
-    try:
-        if target_pgid:
-            os.killpg(target_pgid, signal.SIGTERM)
-        else:
-            os.kill(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
-        return
-
-    deadline = time.monotonic() + _STOP_WAIT_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        except OSError:
-            break
-        time.sleep(0.05)
-
-    try:
-        if target_pgid:
-            os.killpg(target_pgid, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        pass
+    """Terminate process (group) cleanly with graceful stop then force-kill fallback."""
+    compat.terminate_process_tree(pid, pgid, wait_seconds=_STOP_WAIT_SECONDS)
 
 
 def _session_record_path(session_id: str) -> Path:
@@ -339,10 +429,12 @@ def _write_session_record(session: dict[str, Any]) -> None:
     play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
     rec_path = play_dir / f"{session['id']}.session.json"
     pid = int(session.get("pid") or 0)
-    try:
-        pgid = os.getpgid(pid) if pid > 1 else None
-    except OSError:
-        pgid = None
+    pgid = None
+    if not compat.IS_WINDOWS and hasattr(os, "getpgid") and pid > 1:
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
     record = {
         "id": session["id"],
         "pid": pid,
@@ -370,25 +462,18 @@ def _remove_session_record(session_id: str | None) -> None:
 def _pid_matches_session(pid: int, rec: dict[str, Any]) -> bool:
     if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
         return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if not compat.is_pid_alive(pid):
         return False
-    cmdline_path = Path(f"/proc/{pid}/cmdline")
-    try:
-        raw = cmdline_path.read_bytes()
-    except OSError:
-        return False
-    args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\x00") if part]
+    args = compat.get_process_cmdline(pid)
     if not args:
         return False
     expected_bins = {
-        os.path.basename(str(v)).lower()
+        os.path.basename(str(v)).lower().removesuffix(".exe")
         for v in (rec.get("player_path"), rec.get("player"))
         if v
     }
     bin_match = any(
-        any(b in os.path.basename(tok).lower() for b in expected_bins)
+        any(b in os.path.basename(tok.strip('"\'')).lower().removesuffix(".exe") for b in expected_bins)
         for tok in args[:2]
     ) if expected_bins else False
     if not bin_match:
@@ -435,38 +520,33 @@ def reap_orphan_sessions() -> int:
         if str(hdr_file) not in active_headers:
             _remove_file_silent(str(hdr_file))
 
+    cleanup_old_play_logs()
     return reaped
 
 
 def _terminate_session_proc(session: dict[str, Any]) -> None:
     proc = session.get("proc")
     if proc is not None and hasattr(proc, "poll") and proc.poll() is None:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-        try:
-            proc.wait(timeout=_STOP_WAIT_SECONDS)
-        except Exception:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            try:
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
+        compat.terminate_process_tree(proc.pid, proc=proc, wait_seconds=_STOP_WAIT_SECONDS)
     _remove_file_silent(session.get("header_file"))
     session["header_file"] = None
     _remove_session_record(session.get("id"))
     if session.get("log_path"):
         _trim_log_file(session["log_path"])
+
+
+def _finalize_session_log_locked(session: dict[str, Any], rc: int | None) -> None:
+    log_path = session.get("log_path")
+    if not log_path:
+        return
+    if rc not in (None, 0) and not session.get("_exit_logged"):
+        session["_exit_logged"] = True
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        _append_play_log(
+            log_path,
+            f"[ariadm] {ts_str} player={session.get('player')} exited ({_format_exit_reason(rc)})",
+        )
+    _trim_log_file(log_path)
 
 
 def _reap_dead_sessions_locked() -> None:
@@ -482,8 +562,7 @@ def _reap_dead_sessions_locked() -> None:
             _remove_file_silent(s.get("header_file"))
             s["header_file"] = None
             _remove_session_record(sid)
-            if s.get("log_path"):
-                _trim_log_file(s["log_path"])
+            _finalize_session_log_locked(s, rc)
             dead_ids.append(sid)
         elif s.get("state") == "starting":
             s["state"] = "playing"
@@ -535,8 +614,7 @@ def _watch_session(session_id: str, proc: Any) -> None:
         s["state"] = "stopped" if rc == 0 else "error"
         hdr_to_remove = s.get("header_file")
         s["header_file"] = None
-        if s.get("log_path"):
-            _trim_log_file(s["log_path"])
+        _finalize_session_log_locked(s, rc)
         player_id = s.get("player")
         _sessions.pop(session_id, None)
     _remove_session_record(session_id)
@@ -624,7 +702,7 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         or (os.path.basename(real_file_path) if real_file_path else os.path.basename(urlparse(clean_url).path) or clean_url)
     )
 
-    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+    if not compat.IS_WINDOWS and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         raise PlayError(422, "NO_DISPLAY", "Thiếu DISPLAY/WAYLAND_DISPLAY. Hãy chạy daemon trong phiên desktop.")
 
     players = detect_players()
@@ -732,6 +810,7 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         subtitle_path=subtitle_file,
     )
 
+    _maybe_cleanup_old_play_logs()
     play_dir = paths.ensure_dir(paths.play_log_dir(), mode=0o700)
     log_path = str(play_dir / f"{session_id}.log")
     spawn = popen or subprocess.Popen
@@ -744,11 +823,20 @@ def start_play(payload: dict[str, Any], *, popen=None) -> dict[str, Any]:
         raise PlayError(500, "SPAWN_FAILED", f"Không thể mở file log: {exc}") from exc
 
     try:
+        ts_str = time.strftime("%Y-%m-%d %H:%M:%S %z")
+        start_line = f"[ariadm] {ts_str} start player={player_id} kind={kind} target={resolved_target}\n"
+        log_handle.write(start_line.encode("utf-8", errors="replace"))
+        log_handle.flush()
+    except OSError:
+        pass
+
+    try:
         proc = spawn(
             argv,
+            stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **compat.popen_detached_kwargs(True),
         )
     except Exception as exc:
         log_handle.close()

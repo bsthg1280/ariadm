@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "AriaDM — Multi-thread Downloader & Video Sniffer",
   "version": "2.1.0",
+  "key": "MIIBITANBgkqhkiG9w0BAQEFAAOCAQ4AMIIBCQKCAQBxaORGW0YK4cJysH6ad2K5cZd7P3pYGL9S9JEUDylD9JmWSMT2ov3X6RScZvy74xoy8w/4cG9N1Ppkz7grgsJFudYtdyg5ONlcoQMr9BXWTgLS8WKJvYomYhsLeABwu2MusN3s0JVmtOb+axPfSCHL2cNUcdmx3v8FynYoDQOp3rnxJu+MFma+pGZUUp9rFnkiAu7Cb0k3EDohxV9EOvkr+iXKsJF6y+iaJJzzq0pqK/kO1ZCaSOFu5KX/q+yAH7jfYqngXomrbT80D6wn0ybwpbIokYIEruYvW8RD2H/sB8qI4HvUt0XuY5utURY/Yu0k9m5MVxZ49RYlxWEwQAi5AgMBAAE=",
   "description": "Tự động bắt link tải file & video (HLS, DASH, MP4, YouTube...) tăng tốc 16 luồng bằng aria2c & yt-dlp, kèm trình quản lý & phát media mpv/Celluloid/VLC.",
   "icons": {
     "16": "icons/icon16.png",

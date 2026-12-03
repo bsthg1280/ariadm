@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from cli import compat
 from cli.hls import Variant
 from cli.util import has_video_ext, host_of, sanitize_filename, split_template
 
@@ -53,30 +54,31 @@ YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 
 
 def find_ytdlp() -> str | None:
-    return shutil.which("yt-dlp") or (
-        os.path.expanduser("~/.local/bin/yt-dlp")
-        if os.path.exists(os.path.expanduser("~/.local/bin/yt-dlp")) else None
+    return compat.find_executable(
+        ("yt-dlp",),
+        extra_paths=[Path_home_local_bin("yt-dlp")] if not compat.IS_WINDOWS else (),
     )
 
 
+def Path_home_local_bin(name: str):
+    from pathlib import Path
+    return Path.home() / ".local" / "bin" / name
+
+
 def find_aria2c() -> str | None:
-    return shutil.which("aria2c")
+    return compat.find_executable(("aria2c",))
 
 
 def find_ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
+    return compat.find_executable(("ffmpeg",))
 
 
 def find_streamlink() -> str | None:
-    return shutil.which("streamlink")
+    return compat.find_executable(("streamlink",))
 
 
 def find_nm3u8dl() -> str | None:
-    for name in ("N_m3u8DL-RE", "N_m3u8DL-RE.exe", "nm3u8dl-re"):
-        found = shutil.which(name)
-        if found:
-            return found
-    return None
+    return compat.find_executable(("N_m3u8DL-RE", "N_m3u8DL-RE.exe", "nm3u8dl-re"))
 
 
 def is_youtube(url: str) -> bool:
@@ -435,15 +437,33 @@ def run_plan(
     merged: str | None = None
     spawn = popen or subprocess.Popen
 
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if popen is None:
+        popen_kwargs.update(compat.popen_detached_kwargs(new_session))
+        if compat.IS_WINDOWS:
+            extra_dirs = []
+            for tool_path in (find_ffmpeg(), find_aria2c()):
+                if tool_path:
+                    parent = os.path.dirname(tool_path)
+                    if parent and parent not in extra_dirs:
+                        extra_dirs.append(parent)
+            if extra_dirs:
+                env = os.environ.copy()
+                cur_path = env.get("PATH", "")
+                env["PATH"] = os.pathsep.join(extra_dirs) + (os.pathsep + cur_path if cur_path else "")
+                popen_kwargs["env"] = env
+    elif not compat.IS_WINDOWS:
+        popen_kwargs["start_new_session"] = new_session
+
     try:
-        proc = spawn(
-            plan.argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            start_new_session=new_session,
-        )
+        proc = spawn(plan.argv, **popen_kwargs)
     except FileNotFoundError as exc:
         return DownloadResult(False, 127, error_code="UNSUPPORTED", error_msg=str(exc))
     except OSError as exc:
@@ -516,11 +536,12 @@ def run_plan(
 
 
 def tool_report() -> dict[str, Any]:
+    from cli.browser_sniffer import find_browser_executable
     return {
         "yt-dlp": find_ytdlp(),
         "aria2c": find_aria2c(),
         "ffmpeg": find_ffmpeg(),
         "streamlink": find_streamlink(),
         "N_m3u8DL-RE": find_nm3u8dl(),
-        "brave": shutil.which("brave") or shutil.which("brave-browser"),
+        "brave": find_browser_executable(),
     }

@@ -6,6 +6,8 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import string
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -45,11 +47,22 @@ def _current_user() -> str:
 
 def allowed_roots() -> list[str]:
     """Return realpaths of allowed filesystem roots."""
-    roots = [os.path.realpath(os.path.expanduser("~")), os.path.realpath("/mnt")]
-    user = _current_user()
-    if user:
-        roots.append(os.path.realpath(f"/media/{user}"))
-        roots.append(os.path.realpath(f"/run/media/{user}"))
+    roots = [os.path.realpath(os.path.expanduser("~"))]
+    if sys.platform == "win32":
+        sys_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/").upper()
+        for letter in string.ascii_uppercase:
+            drive_prefix = f"{letter}:"
+            if drive_prefix == sys_drive:
+                continue
+            drive_root = f"{drive_prefix}\\"
+            if os.path.exists(drive_root):
+                roots.append(os.path.realpath(drive_root))
+    else:
+        roots.append(os.path.realpath("/mnt"))
+        user = _current_user()
+        if user:
+            roots.append(os.path.realpath(f"/media/{user}"))
+            roots.append(os.path.realpath(f"/run/media/{user}"))
     # Deduplicate while preserving order
     seen: set[str] = set()
     unique: list[str] = []

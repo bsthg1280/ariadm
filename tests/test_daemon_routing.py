@@ -2,6 +2,7 @@
 """Daemon URL routing / argv safety tests (no network, no real downloads)."""
 
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -55,7 +56,11 @@ class UrlClassificationTests(unittest.TestCase):
 
     def test_stop_proc_kills_process_group(self):
         import subprocess
-        proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        from cli import compat
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            **compat.popen_detached_kwargs(True),
+        )
         try:
             srv._stop_proc(proc)
             proc.wait(timeout=5)
